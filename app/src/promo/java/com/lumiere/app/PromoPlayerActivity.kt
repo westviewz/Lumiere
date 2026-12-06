@@ -1,0 +1,499 @@
+package com.lumiere.app
+
+import androidx.compose.ui.graphics.asImageBitmap
+import android.os.Bundle
+import android.os.Looper
+import android.view.KeyEvent
+import android.view.View
+import android.widget.FrameLayout
+import android.widget.ImageView
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import androidx.fragment.app.FragmentActivity
+import androidx.media3.common.Format
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.Player
+import androidx.media3.common.TrackGroup
+import androidx.media3.common.TrackSelectionParameters
+import androidx.media3.common.Tracks
+import androidx.media3.common.SimpleBasePlayer
+import androidx.media3.common.util.UnstableApi
+import com.google.common.util.concurrent.Futures
+import com.google.common.util.concurrent.ListenableFuture
+import com.lumiere.app.i18n.L
+import com.lumiere.app.data.FormFactor
+import com.lumiere.app.data.MediaItem
+import com.lumiere.app.player.PlayerControls
+import com.lumiere.app.player.PlayerEpisodes
+import com.lumiere.app.player.NextUpCard
+import com.lumiere.app.player.PlayerFeedback
+import com.lumiere.app.player.label
+import com.lumiere.app.player.TapZone
+import com.lumiere.app.player.SubtitleStyle
+import com.lumiere.app.player.SyncDelays
+import com.lumiere.app.player.TrackPickerFragment
+import com.lumiere.app.player.TrackPickerHost
+import com.lumiere.app.online.OnlineSubtitles
+import com.lumiere.app.online.SubtitleTarget
+import androidx.media3.common.C
+
+/**
+ * Screenshot fixture for the player's overlay. Draws the real controls layout over a demo picture,
+ * driven by a stand-in player that sits paused (or playing) at a fixed point in a 44 minute film,
+ * so the transport can be captured and checked without a Telegram account or a video file.
+ *
+ *     adb shell am start -n com.lumiere.app.promo/com.lumiere.app.PromoPlayerActivity \
+ *         [--ez tv true] [--ez playing true] [--es feedback ripple|level|scrub|hold|jump|offer|hint|stutter|passed|ask] [--es lighter 480p]
+ *         [--ez nextup true] [--ez menu true] [--ez overflow true] [--ez trickplay true] [--el scrub_at 1265000]
+ *         [--es picker subtitles|online] [--ez subtitles true]
+ *         [--es online signed_out|signed_in|quota|expired|unavailable|empty|offline|subdl|none|live]
+ *         [--ez episodes true] [--es playing S02E02]
+ *
+ * `episodes` opens the episode list (CP40) over a two season show, `playing` picks the episode it
+ * opens on (S01E04 otherwise). The Episodes button is on the row either way; a hold or long press
+ * on a row really marks it, in memory.
+ *
+ * `nextup` raises the next-up card over the bare picture, `menu` More options (the side panel),
+ * `jump` the remote's side figure for a ten second jump. The stand-in player really plays and
+ * pauses, so on a television OK on the focused bar and the play key show the paused cue.
+ *
+ * Nothing here exists in a release build.
+ */
+@UnstableApi
+class PromoPlayerActivity : FragmentActivity(), TrackPickerHost {
+
+    private var controls: PlayerControls? = null
+    private var standIn: StandInPlayer? = null
+    private var delays = SyncDelays()
+    private var style = SubtitleStyle()
+
+    override val player: Player? get() = standIn
+    override fun syncDelaysNow() = delays
+    override fun stepDelay(trackType: Int, direction: Int) {
+        delays = delays.copy(subtitleMs = if (direction == 0) 0 else SyncDelays.step(delays.subtitleMs, direction))
+    }
+    override fun subtitleStyleNow() = style
+    override fun changeSubtitleStyle(style: SubtitleStyle) {
+        this.style = style
+    }
+    override suspend fun onlineTarget() = SubtitleTarget(
+        fileName = "The.Coast.S01E04.1080p.WEB.H264.mkv",
+        sizeBytes = 1_400_000_000,
+        hash = "8e245d9679d31e12",
+        languages = OnlineSubtitles.languagesFor(null),
+    )
+    override fun attachOnlineSubtitle(file: java.io.File, label: String) {
+        android.widget.Toast.makeText(this, L.tracksFileLoaded(label), android.widget.Toast.LENGTH_SHORT).show()
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val tv = intent.getBooleanExtra("tv", false)
+        // `--ez tv false` answers "phone" even on a television, for the phone-shaped captures taken
+        // on the TV emulator with `wm size`; without the extra the hardware decides.
+        if (intent.hasExtra("tv")) FormFactor.override(tv)
+        promoLanguage(intent.getStringExtra("lang"))
+        PromoOnline.install(applicationContext, intent.getStringExtra("online"))
+        setContentView(R.layout.activity_player)
+        findViewById<View>(android.R.id.content).layoutDirection = com.lumiere.app.player.layoutDirectionFor(com.lumiere.app.i18n.Translator.messages.rtl)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        WindowInsetsControllerCompat(window, window.decorView).hide(WindowInsetsCompat.Type.systemBars())
+
+        findViewById<View>(R.id.status_overlay).visibility = View.GONE
+        findViewById<FrameLayout>(R.id.playback_container).addView(
+            ImageView(this).apply {
+                setImageResource(R.drawable.demo_coast)
+                scaleType = ImageView.ScaleType.CENTER_CROP
+            },
+        )
+
+        val player = StandInPlayer(
+            playing = intent.getBooleanExtra("playing", false),
+            withSubtitles = intent.getBooleanExtra("subtitles", false),
+        )
+        val controls = PlayerControls(
+            root = findViewById(R.id.player_root),
+            isTv = tv,
+            player = { player },
+            onVisibility = {},
+            onTogglePlay = { player.playWhenReady = !player.playWhenReady },
+            onPickSubtitles = {
+                TrackPickerFragment.show(supportFragmentManager, R.id.overlay_container, C.TRACK_TYPE_TEXT)
+            },
+            onPickAudio = {},
+            onPickSpeed = {},
+            onCycleOrientation = {},
+            onPlayEpisode = {},
+            onEpisodes = { openPromoEpisodes() },
+        )
+        controls.setEpisodesAvailable(true)
+        controls.setTitle("The Coast", "S01E04 · Nature Channel · 1.4 GB")
+        controls.setEpisodes(demoEpisode(3), demoEpisode(5), L.playerPreviousUp("S01E03"), L.playerNextUp("S01E05"), "S01E03", "S01E05")
+        controls.timeoutMs = 0
+        // `--ez trickplay true`: scrub thumbnails from a fake download of the first 1,520 seconds,
+        // the same run the bar draws as buffered, so a D-pad scrub shows pictures up to there and
+        // none past it. `--el scrub_at <ms>` pins one up at that point for a still.
+        if (intent.getBooleanExtra("trickplay", false) &&
+            com.lumiere.app.data.DeviceQuirks.trickplayMemory(this)
+        ) {
+            controls.thumbnails = PromoThumbnails(this)
+        }
+        controls.show()
+        // `--ez loader true`: the pre-roll loader over everything, with the sample film's art
+        // standing in for the online metadata, as the desktop's PlayerLoaderRenderTest draws it.
+        if (intent.getBooleanExtra("loader", false)) showPromoLoader(tv)
+        this.controls = controls
+        standIn = player
+        player.addListener(object : Player.Listener {
+            override fun onIsPlayingChanged(isPlaying: Boolean) = controls.onPlayingChanged()
+        })
+
+        val feedback = PlayerFeedback(findViewById(R.id.player_root), findViewById(R.id.overlay_container))
+        val root = findViewById<View>(R.id.player_root)
+        root.postDelayed({
+            when (intent.getStringExtra("feedback")) {
+                "ripple" -> {
+                    controls.hideNow()
+                    feedback?.seekStep(TapZone.Right, 30, root.width * 0.8f, root.height * 0.5f)
+                }
+                "level" -> {
+                    controls.hideNow()
+                    feedback?.level(left = false, fraction = 0.6f, brightness = false)
+                }
+                "scrub" -> {
+                    controls.hideNow()
+                    feedback?.scrub(95_000, 1_360_000, 2_634_000)
+                }
+                "hold" -> {
+                    controls.hideNow()
+                    feedback?.holdStarted(2f)
+                }
+                "jump" -> {
+                    controls.hideNow()
+                    feedback.jump(TapZone.Right, 10)
+                }
+                "offer" -> {
+                    controls.hideNow()
+                    feedback.offer(L.playerResumingFrom("13:54"), L.playerStartOver) {}
+                }
+                // HX2's lines: the watchdog's offer, the smoother copy played instead, and the
+                // question before a copy too heavy for this device.
+                "stutter" -> {
+                    controls.hideNow()
+                    feedback.offer(
+                        L.playerStutterOffer(quality = "720p", device = if (tv) "tv" else "phone"),
+                        L.playerStutterSwitch,
+                        holdMs = 60_000L,
+                        focus = tv,
+                    ) {}
+                }
+                "passed" -> {
+                    controls.hideNow()
+                    feedback.offer(
+                        L.playerSmootherCopyPlaying(quality = "720p", heavy = "1080p", device = if (tv) "tv" else "phone"),
+                        L.commonChange,
+                        holdMs = 60_000L,
+                        focus = tv,
+                    ) {}
+                }
+                "ask" -> {
+                    controls.hideNow()
+                    com.lumiere.app.player.PlayerSheets(this, findViewById(R.id.player_root)) {}.showHeavyAsk(
+                        "AV1 10-bit",
+                        if (tv) "tv" else "phone",
+                        intent.getStringExtra("lighter"),
+                    ) { _, _ -> }
+                }
+                "hint" -> {
+                    controls.hideNow()
+                    // As the first playback says it: the remote's keys on a television, the
+                    // gestures that are on (one line each) with "Got it" on a phone.
+                    if (tv) {
+                        feedback.message(L.playerRemoteHint, holdMs = 60_000L)
+                    } else {
+                        feedback.offer(
+                            com.lumiere.app.player.FirstRunHint.phone(com.lumiere.app.player.TouchPrefs(), L).joinToString("\n"),
+                            L.commonGotIt,
+                            holdMs = 60_000L,
+                        ) {}
+                    }
+                }
+            }
+            val pinned = intent.getLongExtra("scrub_at", -1L)
+            if (pinned >= 0 && controls.thumbnails != null) {
+                controls.previewPinned = true
+                controls.preview(pinned)
+            }
+            if (intent.getBooleanExtra("nextup", false)) {
+                controls.hideNow()
+                val card = NextUpCard(
+                    root = findViewById(R.id.player_root),
+                    below = findViewById(R.id.overlay_container),
+                    tv = tv,
+                    onHide = {},
+                    onPlay = {},
+                )
+                card.show("S01E05", 12)
+                if (tv) card.play.requestFocus()
+            }
+            if (intent.getBooleanExtra("episodes", false)) openPromoEpisodes()
+            // `--ez menu true` (or `overflow`, its old name on the phone): More options, the panel
+            // the player's ⋮ opens, over a stand-in for the player's state.
+            if (intent.getBooleanExtra("menu", false) || intent.getBooleanExtra("overflow", false)) {
+                com.lumiere.app.player.PlayerMorePanel(this, findViewById(R.id.player_root), PromoMoreHost(tv)).open()
+            }
+            // `--es picker subtitles` opens the subtitle picker, `online` its "Search online" list.
+            when (intent.getStringExtra("picker")) {
+                "subtitles" -> TrackPickerFragment.show(supportFragmentManager, R.id.overlay_container, C.TRACK_TYPE_TEXT)
+                "online" -> TrackPickerFragment.show(supportFragmentManager, R.id.overlay_container, C.TRACK_TYPE_TEXT, online = true)
+            }
+        }, 600)
+    }
+
+    /** The two remote keys the paused cue answers: OK on the focused bar, and play or pause. */
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_DOWN) {
+            when (event.keyCode) {
+                KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER ->
+                    if (controls?.okOnTimeBar() == true) return true
+                KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
+                    standIn?.let { it.playWhenReady = !it.playWhenReady }
+                    return true
+                }
+            }
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    private fun showPromoLoader(tv: Boolean) {
+        fun art(id: Int) = android.graphics.BitmapFactory.decodeResource(resources, id).asImageBitmap()
+        val content = com.lumiere.app.ui.player.LoaderContent(
+            words = com.lumiere.app.ui.player.LoaderWords(
+                title = "The Quiet Orbit",
+                line = "2024  ·  2h 6m",
+                overview = com.lumiere.app.promo.PromoCatalog.film("quiet_orbit").overview,
+            ),
+            backdrop = art(R.drawable.promo_quiet_orbit_backdrop),
+            poster = art(R.drawable.promo_quiet_orbit_poster),
+        )
+        findViewById<FrameLayout>(R.id.player_root).addView(
+            androidx.compose.ui.platform.ComposeView(this).apply {
+                setContent {
+                    com.lumiere.app.ui.theme.TmMaterialTheme(dark = true) {
+                        com.lumiere.app.ui.player.PlayerLoader(
+                            content = content,
+                            progress = 0.42f,
+                            status = L.playerResumingFrom("13:54"),
+                            note = L.playerCachingRate("160 KB/s"),
+                            tv = tv,
+                        )
+                    }
+                }
+            },
+        )
+    }
+
+    // ---- the episode list (CP40) -------------------------------------------------------------
+
+    private val promoWatched = kotlinx.coroutines.flow.MutableStateFlow<Map<String, Unit>>(
+        mapOf(key(1, 1) to Unit, key(1, 2) to Unit),
+    )
+    private val promoProgress = kotlinx.coroutines.flow.MutableStateFlow(
+        mapOf(key(1, 3) to com.lumiere.app.data.WatchPoint(1_300_000, 2_634_000)),
+    )
+    private var promoAutoplay = true
+
+    private fun key(season: Int, episode: Int) = com.lumiere.app.data.SettingsStore.progressKey(1, (season * 100 + episode).toLong())
+
+    private val coastNames = listOf(
+        "Low Tide", "The Lighthouse", "Fog Bank", "Night Ferry", "Salt Marsh", "Gulls", "Breakwater", "Spring Tide",
+    )
+
+    private val coast: List<MediaItem> by lazy {
+        (1..8).map { coastEpisode(1, it) } + (1..4).map { coastEpisode(2, it) }
+    }
+
+    private fun coastEpisode(season: Int, number: Int) = MediaItem(
+        chatId = 1, messageId = (season * 100 + number).toLong(), fileId = season * 100 + number,
+        title = "The Coast S0${season}E0$number ${coastNames[(number - 1 + (season - 1) * 3) % coastNames.size]}",
+        sizeBytes = 1_400_000_000, durationSec = 2634, mimeType = "video/x-matroska", thumbnailFileId = 0,
+        miniThumbnail = null, date = season * 100 + number,
+        fileName = "The.Coast.S0${season}E0$number.${coastNames[(number - 1 + (season - 1) * 3) % coastNames.size].replace(' ', '.')}.1080p.mkv",
+    )
+
+    private val promoPlaying: MediaItem by lazy {
+        val code = intent.getStringExtra("playing")?.uppercase() ?: "S01E04"
+        coast.firstOrNull { it.fileName.contains(".$code.") } ?: coast[3]
+    }
+
+    private val promoEpisodes: PlayerEpisodes by lazy {
+        PlayerEpisodes(
+            activity = this,
+            root = findViewById(R.id.player_root),
+            progress = promoProgress,
+            watched = promoWatched,
+            actions = com.lumiere.app.ui.player.EpisodesActions(
+                onPlay = { promoEpisodes.close() },
+                onToggleWatched = { item ->
+                    val k = com.lumiere.app.data.SettingsStore.progressKey(item.chatId, item.messageId)
+                    promoWatched.value = if (k in promoWatched.value) promoWatched.value - k else promoWatched.value + (k to Unit)
+                },
+                onAutoplay = { promoAutoplay = it; refreshPromoEpisodes() },
+            ),
+            onClosed = {
+                controls?.show()
+                controls?.focusEpisodes()
+            },
+        )
+    }
+
+    private fun promoEpisodesState(): com.lumiere.app.ui.player.EpisodesState {
+        val steps = com.lumiere.app.data.EpisodeNeighbours.around(promoPlaying, coast)
+        return com.lumiere.app.ui.player.EpisodesState(
+            series = steps.series!!,
+            playing = promoPlaying,
+            previous = steps.previous,
+            previousLabel = steps.previousTag?.let { L.playerPreviousUp(it.label) },
+            next = steps.next,
+            nextLabel = steps.nextTag?.let { L.playerNextUp(it.label) },
+            previousCode = steps.previousTag?.code,
+            nextCode = steps.nextTag?.code,
+            autoplay = promoAutoplay,
+        )
+    }
+
+    private fun openPromoEpisodes() = promoEpisodes.open(promoEpisodesState())
+
+    private fun refreshPromoEpisodes() = promoEpisodes.update(promoEpisodesState())
+
+    private fun demoEpisode(number: Int) = MediaItem(
+        chatId = 1, messageId = number.toLong(), fileId = number, title = "The Coast S01E0$number",
+        sizeBytes = 0, durationSec = 2634, mimeType = "video/x-matroska", thumbnailFileId = 0,
+        miniThumbnail = null, date = 0, fileName = "The.Coast.S01E0$number.mkv",
+    )
+
+    /**
+     * Scrub thumbnails for the stand-in film: the demo pictures in turn, one per 10 second slot,
+     * answered through the same [Trickplay.covered] rule the real frames use, over a fake download
+     * of the first 1,520 seconds of a 1.4 GB file.
+     */
+    private class PromoThumbnails(private val activity: FragmentActivity) : com.lumiere.app.player.ScrubThumbnails {
+        private val pictures = intArrayOf(
+            R.drawable.demo_coast, R.drawable.demo_forest, R.drawable.demo_workshop,
+            R.drawable.demo_kitchen, R.drawable.demo_birthday, R.drawable.demo_tutorial,
+        )
+        private val size = 1_400_000_000L
+        private val duration = 2_634_000L
+        private val spans = listOf(com.lumiere.app.data.Trickplay.Span(0, size * 1_520_000 / duration))
+
+        override fun request(positionMs: Long, onFrame: (android.graphics.Bitmap?) -> Unit) {
+            if (!com.lumiere.app.data.Trickplay.covered(positionMs, duration, size, spans, complete = false)) {
+                onFrame(null)
+                return
+            }
+            val slot = (com.lumiere.app.data.Trickplay.bucketMs(positionMs) / com.lumiere.app.data.Trickplay.STEP_MS).toInt()
+            val bitmap = android.graphics.BitmapFactory.decodeResource(activity.resources, pictures[slot % pictures.size])
+            onFrame(bitmap)
+        }
+
+        override fun release() = Unit
+    }
+
+    /**
+     * Paused 21 minutes into a 44 minute film, with a little over half of it downloaded. With
+     * [withSubtitles], two subtitle tracks (English, Malayalam) that the picker really switches.
+     */
+    private class StandInPlayer(
+        private var playing: Boolean,
+        private val withSubtitles: Boolean = false,
+    ) : SimpleBasePlayer(Looper.getMainLooper()) {
+        private var params: TrackSelectionParameters = TrackSelectionParameters.DEFAULT
+        private val subtitleGroup = TrackGroup(
+            "subtitles",
+            Format.Builder().setId("en").setSampleMimeType(MimeTypes.APPLICATION_SUBRIP).setLanguage("en").build(),
+            Format.Builder().setId("ml").setSampleMimeType(MimeTypes.APPLICATION_SUBRIP).setLanguage("ml").build(),
+        )
+
+        private fun tracks(): Tracks {
+            if (!withSubtitles) return Tracks.EMPTY
+            val off = C.TRACK_TYPE_TEXT in params.disabledTrackTypes
+            val chosen = params.overrides[subtitleGroup]?.trackIndices
+            val selected = BooleanArray(subtitleGroup.length) { !off && (chosen?.contains(it) ?: (it == 0)) }
+            return Tracks(listOf(Tracks.Group(subtitleGroup, false, IntArray(subtitleGroup.length) { C.FORMAT_HANDLED }, selected)))
+        }
+
+        override fun getState(): State = State.Builder()
+            .setAvailableCommands(Player.Commands.Builder().addAllCommands().build())
+            .setTrackSelectionParameters(params)
+            .setPlaylist(listOf(MediaItemData.Builder("demo").setDurationUs(2_634_000_000L).setTracks(tracks()).build()))
+            .setPlayWhenReady(playing, Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST)
+            .setPlaybackState(Player.STATE_READY)
+            .setContentPositionMs(1_265_000)
+            .setContentBufferedPositionMs(PositionSupplier.getConstant(1_520_000))
+            .build()
+
+        /** A committed scrub lands nowhere: the stand-in stays where it is, and does not crash. */
+        override fun handleSeek(mediaItemIndex: Int, positionMs: Long, seekCommand: Int): ListenableFuture<*> =
+            Futures.immediateVoidFuture()
+
+        override fun handleSetTrackSelectionParameters(parameters: TrackSelectionParameters): ListenableFuture<*> {
+            params = parameters
+            return Futures.immediateVoidFuture()
+        }
+
+        override fun handleSetPlayWhenReady(playWhenReady: Boolean): ListenableFuture<*> {
+            playing = playWhenReady
+            return Futures.immediateVoidFuture()
+        }
+    }
+}
+
+/** The More panel's stand-in for the player: a video playing, nothing marked yet. */
+private class PromoMoreHost(override val tv: Boolean) : com.lumiere.app.player.PlayerMoreHost {
+    private var shape = com.lumiere.app.player.VideoScale.Fit
+    private var speed = 1f
+    private var boost = false
+    override fun title() = "The Coast S01E04"
+    override fun sideways() = true
+    override fun phoneEntries() = com.lumiere.app.player.PlayerMenu.phoneEntries(
+        pictureInPicture = true,
+        openInAnotherApp = true,
+        saveToDownloads = true,
+        markWatched = true,
+        saveFrame = true,
+        pictureShape = true,
+    )
+    override fun tvEntries() = com.lumiere.app.player.PlayerMenu.tvEntries(
+        pictureInPicture = true,
+        saveToDownloads = true,
+        markWatched = true,
+        pictureShape = true,
+    )
+    override fun shape() = shape
+    override fun speed() = speed
+    override fun skipSilence() = false
+    override fun volumeBoost() = boost
+    override fun nightMode() = false
+    override fun evenVolume() = true
+    override fun sleepDetail(): String? = null
+    override fun sleepChoice(): Int? = null
+    override fun chapter(): String? = null
+    override fun watched() = false
+    override fun playbackDetails() = "The Coast S01E04" to listOf("1920 x 1080, 23.976 fps", "Video codec: avc")
+    override fun onPhoneEntry(entry: com.lumiere.app.player.PhoneMenuEntry) {
+        if (entry == com.lumiere.app.player.PhoneMenuEntry.VolumeBoost) boost = !boost
+    }
+    override fun onTvEntry(entry: com.lumiere.app.player.PlayerMenuEntry) {
+        if (entry == com.lumiere.app.player.PlayerMenuEntry.VolumeBoost) boost = !boost
+    }
+    override fun setShape(scale: com.lumiere.app.player.VideoScale) {
+        shape = scale
+    }
+    override fun setSpeed(speed: Float) {
+        this.speed = speed
+    }
+    override fun setSkipSilence(on: Boolean) = Unit
+    override fun setSleep(minutes: Int?) = Unit
+    override fun closed() = Unit
+}

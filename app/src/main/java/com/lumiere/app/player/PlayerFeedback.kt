@@ -1,0 +1,762 @@
+package com.lumiere.app.player
+
+import android.animation.ValueAnimator
+import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RectF
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.os.Build
+import android.os.SystemClock
+import android.view.Gravity
+import com.lumiere.app.ui.components.haptic
+import android.view.View
+import android.view.ViewGroup
+import android.view.animation.LinearInterpolator
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.TextView
+import androidx.core.content.ContextCompat
+import com.lumiere.app.R
+import com.lumiere.app.i18n.L
+import com.lumiere.app.i18n.Translator
+import kotlin.math.roundToInt
+
+/**
+ * Everything a touch on the phone's picture puts on screen while it is happening.
+ *
+ * Each gesture answers where the finger is and for as long as the gesture lasts (play and pause
+ * are the row's own, see [PauseControls]): a double tap on a side draws YouTube's half-moon with chevrons
+ * and a running total, a held finger keeps a speed pill up until it lifts, a vertical drag fills a
+ * level bar on its own side, a sideways drag shows where it would land. The one text pill
+ * ([message]) answers everything that is not a gesture too, on a television as well: a remote's
+ * jump figure, a new speed, a label. [offer] is the line with a button, for undoing what the
+ * player did by itself.
+ *
+ * Built in code and laid over the controls, under the track pickers. The touch pieces only fire
+ * from the phone's gestures; the text pill and the offer serve both devices.
+ */
+class PlayerFeedback(private val root: FrameLayout, insertBelow: View?) {
+
+    private val context: Context = root.context
+    private val density = context.resources.displayMetrics.density
+    private fun dp(value: Float) = (value * density).roundToInt()
+
+    // Declared before the views below, whose initialisers read it.
+    private val wrap = ViewGroup.LayoutParams.WRAP_CONTENT
+
+    /** Set from the viewer's preference; the system's own haptics switch is honoured regardless. */
+    var hapticsEnabled = true
+
+    private val ripple = SeekRipple(context)
+    private val hold = pill().apply {
+        layoutParams = FrameLayout.LayoutParams(wrap, wrap, Gravity.TOP or Gravity.CENTER_HORIZONTAL)
+            .apply { topMargin = dp(84f) }
+    }
+    /** The one text answer: a label for a setting that changed, or a figure for a remote's jump. */
+    private val note = pill().apply {
+        layoutParams = FrameLayout.LayoutParams(wrap, wrap, Gravity.CENTER)
+        textSize = 16f
+        typeface = Typeface.DEFAULT
+        accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+    }
+    private var onZoomReset: (() -> Unit)? = null
+
+    /**
+     * The free zoom's figure ("Zoom 135%"), up while a pinch or a drag moves the picture and a
+     * moment after. A tap on it puts the picture back at 100 per cent; TalkBack reads the figure
+     * as it settles and offers the same reset as the chip's action.
+     */
+    private val zoomChip = pill().apply {
+        layoutParams = FrameLayout.LayoutParams(wrap, wrap, Gravity.TOP or Gravity.CENTER_HORIZONTAL)
+            .apply { topMargin = dp(84f) }
+        accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        isClickable = true
+        setOnClickListener { onZoomReset?.invoke() }
+        androidx.core.view.ViewCompat.replaceAccessibilityAction(
+            this,
+            androidx.core.view.accessibility.AccessibilityNodeInfoCompat.AccessibilityActionCompat.ACTION_CLICK,
+            L.playerResetZoom,
+            null,
+        )
+    }
+    private val level = LevelPill(context)
+    private val scrub = ScrubCard(context)
+    private val offer = OfferPill(context)
+    private val spinner = ProgressBar(context).apply {
+        isIndeterminate = true
+        indeterminateTintList = android.content.res.ColorStateList.valueOf(Color.WHITE)
+        // The same tonal disc as the play button it stands in for, so a white ring still reads
+        // on a bright frame; the ring is drawn inside the padding.
+        background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(ContextCompat.getColor(context, R.color.player_tonal_button))
+        }
+        val inset = dp(12f)
+        setPadding(inset, inset, inset, inset)
+    }
+
+    init {
+        val at = insertBelow?.let { root.indexOfChild(it) }?.takeIf { it >= 0 } ?: root.childCount
+        // Inserted in reverse so they land in this order, bottom to top.
+        listOf(spinner, scrub, level, hold, zoomChip, note, offer, ripple).forEach { view ->
+            if (view.layoutParams == null) {
+                view.layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                )
+            }
+            view.visibility = View.GONE
+            root.addView(view, at)
+        }
+        level.layoutParams = FrameLayout.LayoutParams(dp(36f), dp(196f), Gravity.CENTER_VERTICAL)
+        scrub.layoutParams = FrameLayout.LayoutParams(wrap, wrap, Gravity.CENTER)
+        spinner.layoutParams = FrameLayout.LayoutParams(dp(72f), dp(72f), Gravity.CENTER)
+    }
+
+    // ---- waiting -----------------------------------------------------------------------------
+
+    private var waiting = false
+    private var controlsUp = false
+    private val showSpinner = Runnable { spinner.visibility = View.VISIBLE }
+
+    /** A stall mid-play. Shown a beat late, so the brief wait after each jump does not flicker. */
+    fun buffering(on: Boolean) {
+        waiting = on
+        renderSpinner()
+    }
+
+    /** While the row is up its play disc spins instead, in the same spot. */
+    fun controlsShown(up: Boolean) {
+        controlsUp = up
+        renderSpinner()
+    }
+
+    private fun renderSpinner() {
+        spinner.removeCallbacks(showSpinner)
+        if (!waiting || controlsUp) {
+            spinner.visibility = View.GONE
+        } else if (spinner.visibility != View.VISIBLE) {
+            spinner.postDelayed(showSpinner, SPINNER_DELAY_MS)
+        }
+    }
+
+    // ---- text ---------------------------------------------------------------------------------
+
+    private val hideNote = Runnable {
+        note.animate().alpha(0f).setDuration(FADE_MS).withEndAction { note.visibility = View.GONE }.start()
+    }
+
+    /**
+     * A short label for something that just changed ("Fit", "1.5x", "Marked as watched"), or on a
+     * television the remote's jump figure. [side] is where the finger or key was, so the figure
+     * reads as an answer to it: [PlayerGestures.SIDE_LEFT], [PlayerGestures.SIDE_RIGHT] or the middle.
+     * It stays [holdMs], which a first-run hint stretches so there is time to read it.
+     */
+    fun message(text: String, side: Int = PlayerGestures.SIDE_CENTRE, holdMs: Long = NOTE_MS) {
+        note.text = text
+        (note.layoutParams as FrameLayout.LayoutParams).let { params ->
+            val gravity = Gravity.CENTER_VERTICAL or when (side) {
+                PlayerGestures.SIDE_LEFT -> Gravity.START
+                PlayerGestures.SIDE_RIGHT -> Gravity.END
+                else -> Gravity.CENTER_HORIZONTAL
+            }
+            val margin = dp(SIDE_MARGIN_DP)
+            if (params.gravity != gravity || params.marginStart != margin) {
+                params.gravity = gravity
+                params.marginStart = margin
+                params.marginEnd = margin
+                note.layoutParams = params
+            }
+        }
+        note.removeCallbacks(hideNote)
+        note.animate().cancel()
+        note.alpha = 1f
+        note.visibility = View.VISIBLE
+        note.postDelayed(hideNote, holdMs)
+    }
+
+    /** Puts the text pill away now, fading as it would by itself: a long note the viewer is done with. */
+    fun dismissMessage() {
+        if (note.visibility != View.VISIBLE) return
+        note.removeCallbacks(hideNote)
+        hideNote.run()
+    }
+
+    // ---- an offer -----------------------------------------------------------------------------
+
+    /**
+     * A line with one button, low in the picture and gone by itself after a few seconds: the way to
+     * undo something the player did on its own, such as resuming where the viewer left off, with
+     * "Start over" one tap away instead of a menu line.
+     */
+    fun offer(text: String, action: String, holdMs: Long = OFFER_MS, tick: Boolean = false, focus: Boolean = false, onAction: () -> Unit) =
+        offer.show(text, action, holdMs, tick, focus, onAction)
+
+    /** Whether an offer is on screen now: on a television OK is then its button ([takeOffer]). */
+    val offerUp: Boolean get() = offer.visibility == View.VISIBLE && offer.pending != null
+
+    /** Presses the offer's button, as OK on a remote does while it is up; false when none is. */
+    fun takeOffer(): Boolean = offer.press()
+
+    /** Puts the offer away without its action: Back on a remote. */
+    fun dismissOffer() = offer.dismiss()
+
+    // ---- double tap --------------------------------------------------------------------------
+
+    /**
+     * One more step in a run of double taps. [totalSeconds] is the run's whole distance so far, so
+     * the label counts up 10, 20, 30 as the taps keep coming.
+     */
+    fun seekStep(zone: TapZone, totalSeconds: Long, x: Float, y: Float) {
+        haptic(confirm = false)
+        ripple.step(zone, totalSeconds, x, y)
+    }
+
+    /**
+     * A key's jump, from a remote or a keyboard: the double tap's half-moon, chevrons and running
+     * total on the side the jump went, as if the tap had landed in the middle of that side. A held
+     * key's [pace] (how many plain steps this one was, to one decimal) shows after the
+     * total as the glyph and figure, so the viewer sees the scan speed up.
+     */
+    fun jump(zone: TapZone, totalSeconds: Long, pace: Float = 1f) {
+        val sideCentre = root.width * TapZone.SIDE_FRACTION / 2f
+        val x = if (zone == TapZone.Left) sideCentre else root.width - sideCentre
+        ripple.step(zone, totalSeconds, x, root.height / 2f, pace)
+    }
+
+    // ---- hold --------------------------------------------------------------------------------
+
+    fun holdStarted(speed: Float) {
+        root.haptic(com.lumiere.app.ui.components.Haptic.GestureStart, hapticsEnabled)
+        hold.text = "${TouchPrefs.holdLabel(speed)}   ▶▶"
+        hold.animate().cancel()
+        hold.alpha = 1f
+        hold.visibility = View.VISIBLE
+    }
+
+    fun holdEnded() {
+        if (hold.visibility != View.VISIBLE) return
+        root.haptic(com.lumiere.app.ui.components.Haptic.GestureEnd, hapticsEnabled)
+        hold.animate().alpha(0f).setDuration(FADE_MS).withEndAction { hold.visibility = View.GONE }.start()
+    }
+
+    // ---- zoom --------------------------------------------------------------------------------
+
+    private val hideZoom = Runnable {
+        zoomChip.animate().alpha(0f).setDuration(FADE_MS).withEndAction { zoomChip.visibility = View.GONE }.start()
+    }
+
+    /**
+     * The zoom's figure, [text]. Held up while [live] (fingers still on the picture), then gone a
+     * moment after; [onReset] is what a tap on it does.
+     */
+    fun zoom(text: String, live: Boolean, onReset: () -> Unit) {
+        onZoomReset = onReset
+        if (zoomChip.text != text) zoomChip.text = text
+        zoomChip.removeCallbacks(hideZoom)
+        zoomChip.animate().cancel()
+        zoomChip.alpha = 1f
+        zoomChip.visibility = View.VISIBLE
+        if (!live) zoomChip.postDelayed(hideZoom, ZOOM_MS)
+    }
+
+    /** The zoom's figure away at once: picture in picture, the lock, a new shape. */
+    fun zoomGone() {
+        zoomChip.removeCallbacks(hideZoom)
+        zoomChip.animate().cancel()
+        zoomChip.visibility = View.GONE
+    }
+
+    /** Whether a touch at these window coordinates lands on the zoom's figure, which takes it. */
+    fun isOnZoomChip(rawX: Float, rawY: Float): Boolean {
+        if (zoomChip.visibility != View.VISIBLE || zoomChip.alpha < 0.5f) return false
+        val at = IntArray(2)
+        zoomChip.getLocationInWindow(at)
+        return rawX >= at[0] && rawX < at[0] + zoomChip.width && rawY >= at[1] && rawY < at[1] + zoomChip.height
+    }
+
+    // ---- brightness and volume ---------------------------------------------------------------
+
+    /** What a tap on the brightness pill does: back to the system's own level (WP-27). */
+    var onBrightnessReset: (() -> Unit)? = null
+
+    /** True while the pill on screen is the brightness one. */
+    private var levelIsBrightness = false
+
+    init {
+        level.setOnClickListener { if (levelIsBrightness) onBrightnessReset?.invoke() }
+    }
+
+    /** Whether a touch at these window coordinates lands on the brightness pill, which takes it. */
+    fun isOnBrightnessPill(rawX: Float, rawY: Float): Boolean {
+        if (!levelIsBrightness || level.visibility != View.VISIBLE || level.alpha < 0.5f) return false
+        val at = IntArray(2)
+        level.getLocationInWindow(at)
+        return rawX >= at[0] && rawX < at[0] + level.width && rawY >= at[1] && rawY < at[1] + level.height
+    }
+
+    /** [fraction] 0 to 1; the pill sits on [left]'s side, the side the finger is dragging. */
+    fun level(left: Boolean, fraction: Float, brightness: Boolean) {
+        levelIsBrightness = brightness
+        (level.layoutParams as FrameLayout.LayoutParams).let { params ->
+            val gravity = Gravity.CENTER_VERTICAL or if (left) Gravity.START else Gravity.END
+            if (params.gravity != gravity) {
+                params.gravity = gravity
+                params.marginStart = dp(SIDE_MARGIN_DP)
+                params.marginEnd = dp(SIDE_MARGIN_DP)
+                level.layoutParams = params
+            }
+        }
+        level.show(fraction, brightness)
+    }
+
+    // ---- sideways scrub ----------------------------------------------------------------------
+
+    fun scrub(deltaMs: Long, targetMs: Long, durationMs: Long, rate: Float = 1f) = scrub.show(deltaMs, targetMs, durationMs, rate)
+
+    fun scrubEnded() = scrub.hideSoon()
+
+    /** Drops everything at once, for picture in picture and the lock. */
+    fun clear() {
+        waiting = false
+        spinner.removeCallbacks(showSpinner)
+        note.removeCallbacks(hideNote)
+        zoomChip.removeCallbacks(hideZoom)
+        offer.dismiss()
+        listOf(ripple, hold, zoomChip, note, level, scrub, spinner).forEach {
+            it.animate().cancel()
+            it.visibility = View.GONE
+        }
+        ripple.stop()
+    }
+
+    /** Through the app's one mapping ([com.lumiere.app.ui.components.Haptics]), with its TV and no-vibrator gates. */
+    private fun haptic(confirm: Boolean) {
+        root.haptic(if (confirm) com.lumiere.app.ui.components.Haptic.Confirm else com.lumiere.app.ui.components.Haptic.Tick, hapticsEnabled)
+    }
+
+    private fun pill(): TextView = TextView(context).apply {
+        background = ContextCompat.getDrawable(context, R.drawable.bg_player_chip)
+        setPadding(dp(20f), dp(10f), dp(20f), dp(10f))
+        setTextColor(ContextCompat.getColor(context, R.color.text_primary))
+        textSize = 15f
+        typeface = Typeface.DEFAULT_BOLD
+    }
+
+    // =========================================================================================
+
+    /**
+     * YouTube's double tap answer, re-implemented: a pale half-moon over that third of the
+     * picture, a ripple from the finger, three chevrons lighting in turn, and the run's total.
+     */
+    private inner class SeekRipple(context: Context) : View(context) {
+        private val moon = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x38FFFFFF }
+        private val wave = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
+        private val chevron = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
+        private val label = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textAlign = Paint.Align.CENTER
+            textSize = 14f * density
+            typeface = Typeface.DEFAULT_BOLD
+        }
+
+        /**
+         * The tonal pill the chevrons and the figure sit on. The half-moon is pale on purpose, so
+         * on a bright frame white chevrons and a white figure over it were white on white; the
+         * pill is the player's caption tone, the same as every other small text over the picture.
+         */
+        private val plate = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = ContextCompat.getColor(context, R.color.player_tonal)
+        }
+        private val plateRect = RectF()
+        private val oval = RectF()
+        private val path = Path()
+
+        private var zone = TapZone.Right
+        private var seconds = 0L
+        private var pace = 1f
+        private var tapX = 0f
+        private var tapY = 0f
+        private var tappedAt = 0L
+        private var ticker: ValueAnimator? = null
+        private val hide = Runnable {
+            animate().alpha(0f).setDuration(FADE_MS).withEndAction {
+                visibility = GONE
+                stop()
+            }.start()
+        }
+
+        fun step(side: TapZone, totalSeconds: Long, x: Float, y: Float, pace: Float = 1f) {
+            zone = side
+            seconds = totalSeconds
+            this.pace = pace
+            tapX = x
+            tapY = y
+            tappedAt = SystemClock.uptimeMillis()
+            removeCallbacks(hide)
+            animate().cancel()
+            alpha = 1f
+            visibility = VISIBLE
+            if (ticker == null) {
+                ticker = ValueAnimator.ofFloat(0f, 1f).apply {
+                    duration = CHEVRON_CYCLE_MS
+                    repeatCount = ValueAnimator.INFINITE
+                    interpolator = LinearInterpolator()
+                    addUpdateListener { invalidate() }
+                    start()
+                }
+            }
+            postDelayed(hide, SeekCounter.WINDOW_MS)
+            invalidate()
+        }
+
+        fun stop() {
+            ticker?.cancel()
+            ticker = null
+            removeCallbacks(hide)
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            val w = width.toFloat()
+            val h = height.toFloat()
+            if (w <= 0f || h <= 0f) return
+            val left = zone == TapZone.Left
+            val side = w * TapZone.SIDE_FRACTION
+            val save = canvas.save()
+            // The half-moon: an oval much taller than the screen, so only its gentle inner curve
+            // shows, the edge of the frame cutting off the rest.
+            if (left) {
+                oval.set(-side * 0.7f, -h * 0.3f, side, h * 1.3f)
+                canvas.clipRect(0f, 0f, side, h)
+            } else {
+                oval.set(w - side, -h * 0.3f, w + side * 0.7f, h * 1.3f)
+                canvas.clipRect(w - side, 0f, w, h)
+            }
+            canvas.drawOval(oval, moon)
+            canvas.clipPath(Path().apply { addOval(oval, Path.Direction.CW) })
+
+            // The ripple from the finger, growing out and fading over its first stretch.
+            val age = (SystemClock.uptimeMillis() - tappedAt).coerceAtLeast(0L)
+            if (age < WAVE_MS) {
+                val t = age / WAVE_MS.toFloat()
+                wave.alpha = ((1f - t) * 0x33).roundToInt()
+                canvas.drawCircle(tapX, tapY, side * (0.2f + 0.9f * t), wave)
+            }
+            canvas.restoreToCount(save)
+
+            // Three chevrons, each lit in turn, pointing the way the jump went.
+            val cx = if (left) side * 0.5f else w - side * 0.5f
+            val cy = h / 2f - 14f * density
+            val size = 9f * density
+            val phase = ticker?.animatedValue as? Float ?: 0f
+            val text = seekLabel(seconds, pace, left)
+            val baseline = cy + size + 22f * density
+            val halfWidth = maxOf(label.measureText(text), size * 4.2f) / 2f + 16f * density
+            plateRect.set(cx - halfWidth, cy - size / 2f - 12f * density, cx + halfWidth, baseline + label.descent() + 10f * density)
+            val corner = 24f * density
+            canvas.drawRoundRect(plateRect, corner, corner, plate)
+            for (i in 0 until 3) {
+                val order = if (left) 2 - i else i
+                val lit = ((phase * 3f) - order).let { if (it in 0f..1f) 1f - it else 0f }
+                chevron.alpha = (0x55 + 0xAA * lit).roundToInt().coerceIn(0, 255)
+                val x = cx + (i - 1) * size * 1.6f
+                path.reset()
+                if (left) {
+                    path.moveTo(x + size / 2, cy - size / 2)
+                    path.lineTo(x - size / 2, cy)
+                    path.lineTo(x + size / 2, cy + size / 2)
+                } else {
+                    path.moveTo(x - size / 2, cy - size / 2)
+                    path.lineTo(x + size / 2, cy)
+                    path.lineTo(x - size / 2, cy + size / 2)
+                }
+                path.close()
+                canvas.drawPath(path, chevron)
+            }
+            canvas.drawText(text, cx, baseline, label)
+        }
+    }
+
+    /** A slim vertical gauge: percentage on top, the fill, the icon at the foot. */
+    private inner class LevelPill(context: Context) : View(context) {
+        private val back = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xCC101014.toInt() }
+        private val track = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x40FFFFFF }
+        private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
+        private val text = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textAlign = Paint.Align.CENTER
+            textSize = 12f * density
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        private val rect = RectF()
+        private var fraction = 0f
+        private var brightness = true
+        private val hide = Runnable {
+            animate().alpha(0f).setDuration(FADE_MS).withEndAction { visibility = GONE }.start()
+        }
+
+        fun show(value: Float, isBrightness: Boolean) {
+            fraction = value.coerceIn(0f, 1f)
+            brightness = isBrightness
+            removeCallbacks(hide)
+            animate().cancel()
+            alpha = 1f
+            visibility = VISIBLE
+            postDelayed(hide, LINGER_MS)
+            invalidate()
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            val w = width.toFloat()
+            val h = height.toFloat()
+            rect.set(0f, 0f, w, h)
+            canvas.drawRoundRect(rect, w / 2, w / 2, back)
+            val top = 30f * density
+            val bottom = h - 34f * density
+            val barHalf = 3f * density
+            rect.set(w / 2 - barHalf, top, w / 2 + barHalf, bottom)
+            canvas.drawRoundRect(rect, barHalf, barHalf, track)
+            rect.top = bottom - (bottom - top) * fraction
+            canvas.drawRoundRect(rect, barHalf, barHalf, fill)
+            canvas.drawText(Translator.messages.formatter.number((fraction * 100).roundToInt()), w / 2, 20f * density, text)
+            val iconRes = when {
+                brightness -> R.drawable.ic_brightness
+                fraction <= 0f -> R.drawable.ic_volume_off
+                else -> R.drawable.ic_volume
+            }
+            ContextCompat.getDrawable(context, iconRes)?.let { icon ->
+                val s = (18f * density).roundToInt()
+                val left = ((w - s) / 2).roundToInt()
+                val iconTop = (h - 8f * density - s).roundToInt()
+                icon.setBounds(left, iconTop, left + s, iconTop + s)
+                icon.setTint(Color.WHITE)
+                icon.draw(canvas)
+            }
+        }
+    }
+
+    /** Where a sideways drag would land: the jump, then target over total, then a bar. */
+    private inner class ScrubCard(context: Context) : LinearLayout(context) {
+        private val delta = TextView(context).apply {
+            setTextColor(Color.WHITE)
+            textSize = 24f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+        }
+        private val target = TextView(context).apply {
+            setTextColor(0xE6FFFFFF.toInt())
+            textSize = 14f
+            gravity = Gravity.CENTER
+        }
+        private val bar = ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 1000
+            progressTintList = android.content.res.ColorStateList.valueOf(
+                ContextCompat.getColor(context, R.color.accent),
+            )
+        }
+        /** How to scrub finer, or the slower rate the finger is at ([FineScrub]). */
+        private val rateLine = TextView(context).apply {
+            setTextColor(0xB3FFFFFF.toInt())
+            textSize = 12f
+            gravity = Gravity.CENTER
+        }
+        private var shownRate = 1f
+        private val hide = Runnable {
+            animate().alpha(0f).setDuration(FADE_MS).withEndAction { visibility = GONE }.start()
+        }
+
+        init {
+            orientation = VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            background = ContextCompat.getDrawable(context, R.drawable.bg_player_chip)
+            setPadding(dp(24f), dp(14f), dp(24f), dp(16f))
+            addView(delta)
+            addView(target)
+            addView(bar, LayoutParams(dp(180f), dp(8f)).apply { topMargin = dp(10f) })
+            addView(rateLine, LayoutParams(wrap, wrap).apply { topMargin = dp(8f) })
+        }
+
+        fun show(deltaMs: Long, targetMs: Long, durationMs: Long, rate: Float) {
+            val slowed = FineScrub.hint(rate)
+            rateLine.text = slowed ?: L.playerScrubFiner
+            rateLine.setTextColor(if (slowed != null) ContextCompat.getColor(context, R.color.accent) else 0xB3FFFFFF.toInt())
+            if (rate != shownRate) {
+                shownRate = rate
+                // A small pop as the rate changes, so the slowing is felt in the eye as well.
+                if (!com.lumiere.app.ui.theme.Motion.reduced && com.lumiere.app.ui.theme.systemAnimatorsEnabled(root.context)) {
+                    rateLine.scaleX = 1.15f
+                    rateLine.scaleY = 1.15f
+                    rateLine.animate().scaleX(1f).scaleY(1f).setDuration(FADE_MS / 2).start()
+                }
+                haptic(confirm = false)
+            }
+            val sign = if (deltaMs >= 0) "+" else "-"
+            delta.text = sign + Translator.messages.formatter.clock(kotlin.math.abs(deltaMs))
+            target.text = "${Translator.messages.formatter.clock(targetMs)} / ${Translator.messages.formatter.clock(durationMs)}"
+            bar.progress = if (durationMs > 0) (targetMs * 1000 / durationMs).toInt() else 0
+            removeCallbacks(hide)
+            animate().cancel()
+            alpha = 1f
+            visibility = VISIBLE
+        }
+
+        fun hideSoon() {
+            shownRate = 1f
+            removeCallbacks(hide)
+            postDelayed(hide, SCRUB_LINGER_MS)
+        }
+    }
+
+    /** The text and its one button, in the same chip as the other pills. */
+    private inner class OfferPill(context: Context) : LinearLayout(context) {
+        /** A tick before the text, for an offer that answers something done ("Frame saved"). */
+        private val tickView = android.widget.ImageView(context).apply {
+            setImageResource(R.drawable.ic_tick)
+            visibility = GONE
+            importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        private val label = TextView(context).apply {
+            setTextColor(ContextCompat.getColor(context, R.color.text_primary))
+            textSize = 15f
+        }
+        private val button = TextView(context).apply {
+            setTextColor(ContextCompat.getColor(context, R.color.accent))
+            textSize = 15f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            minHeight = dp(48f)
+            minWidth = dp(48f)
+            setPadding(dp(8f), 0, dp(4f), 0)
+            isClickable = true
+            isFocusable = true
+        }
+        private val hide = Runnable { dismiss() }
+
+        /** The action of the offer up now, null once it went. */
+        var pending: (() -> Unit)? = null
+            private set
+
+        /** What held the focus before a focused offer took it, given back when the offer goes. */
+        private var focusBefore: View? = null
+
+        fun press(): Boolean {
+            val action = pending ?: return false
+            dismiss()
+            action()
+            return true
+        }
+
+        init {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = ContextCompat.getDrawable(context, R.drawable.bg_player_chip)
+            setPadding(dp(20f), dp(2f), dp(12f), dp(2f))
+            addView(tickView, LayoutParams(dp(22f), dp(22f)).apply { marginEnd = dp(10f) })
+            addView(label, LayoutParams(wrap, wrap).apply { marginEnd = dp(8f) })
+            addView(button, LayoutParams(wrap, wrap))
+            layoutParams = FrameLayout.LayoutParams(wrap, wrap, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
+                .apply { bottomMargin = dp(OFFER_BOTTOM_DP) }
+            // The pill takes its own touches; the picture's gestures never see them.
+            isClickable = true
+        }
+
+        fun show(text: String, action: String, holdMs: Long, tick: Boolean, focus: Boolean, onAction: () -> Unit) {
+            label.text = text
+            tickView.visibility = if (tick) VISIBLE else GONE
+            tickView.animate().cancel()
+            // The tick pops in on a small overshoot; with less motion asked for it is just there.
+            val moving = !com.lumiere.app.ui.theme.Motion.reduced && com.lumiere.app.ui.theme.systemAnimatorsEnabled(root.context)
+            if (tick && moving) {
+                tickView.scaleX = 0.4f
+                tickView.scaleY = 0.4f
+                tickView.animate().scaleX(1f).scaleY(1f).setDuration(TICK_MS)
+                    .setInterpolator(android.view.animation.OvershootInterpolator(2.5f)).start()
+            } else {
+                tickView.scaleX = 1f
+                tickView.scaleY = 1f
+            }
+            // A few lines of hint must wrap beside the button rather than push it off a narrow screen.
+            label.maxWidth = (resources.displayMetrics.widthPixels - dp(OFFER_SIDE_ROOM_DP)).coerceAtLeast(dp(160f))
+            button.text = action
+            pending = onAction
+            button.setOnClickListener { press() }
+            removeCallbacks(hide)
+            animate().cancel()
+            alpha = 1f
+            visibility = VISIBLE
+            postDelayed(hide, holdMs)
+            // A remote reaches the button at once: it takes the focus, drawn as a ring, and gives
+            // it back to whatever had it when the offer goes.
+            if (focus) {
+                focusBefore = root.findFocus()
+                // The television's focused look: the white pill with near-black text, as the time readout has it.
+                button.background = ContextCompat.getDrawable(context, R.drawable.bg_tv_focus_pill)
+                button.setTextColor(
+                    android.content.res.ColorStateList(
+                        arrayOf(intArrayOf(android.R.attr.state_focused), intArrayOf()),
+                        intArrayOf(
+                            // The glyphs' own focused dark, from their colour list.
+                            ContextCompat.getColorStateList(context, R.color.player_control_icon)
+                                ?.getColorForState(intArrayOf(android.R.attr.state_focused), FOCUSED_TEXT)
+                                ?: FOCUSED_TEXT,
+                            ContextCompat.getColor(context, R.color.accent),
+                        ),
+                    ),
+                )
+                button.setPadding(dp(16f), 0, dp(16f), 0)
+                button.requestFocus()
+            }
+        }
+
+        fun dismiss() {
+            removeCallbacks(hide)
+            pending = null
+            if (button.hasFocus()) {
+                val before = focusBefore
+                focusBefore = null
+                if (before?.isAttachedToWindow == true) before.requestFocus() else button.clearFocus()
+            }
+            if (visibility != VISIBLE) return
+            animate().alpha(0f).setDuration(FADE_MS).withEndAction { visibility = GONE }.start()
+        }
+    }
+
+    private companion object {
+        const val FADE_MS = 300L
+        const val NOTE_MS = 900L
+
+        /** How long the zoom's figure stays after the fingers lift: long enough to reach for it. */
+        const val ZOOM_MS = 1_800L
+        const val OFFER_MS = 7_000L
+        const val FOCUSED_TEXT = 0xFF111111.toInt()
+        const val TICK_MS = 260L
+        const val OFFER_BOTTOM_DP = 148f
+
+        /** What the offer leaves of the screen's width for its text: the button, the padding and a margin. */
+        const val OFFER_SIDE_ROOM_DP = 160f
+        const val SPINNER_DELAY_MS = 400L
+        const val WAVE_MS = 650L
+        const val CHEVRON_CYCLE_MS = 750L
+        const val LINGER_MS = 1_000L
+        const val SCRUB_LINGER_MS = 400L
+        const val SIDE_MARGIN_DP = 40f
+    }
+}
+
+/**
+ * The figure under a jump's chevrons: the run's total, and for a held key past its first stretch
+ * the pace after it, the glyph pointing the way the jump goes and the figure as the speed menu
+ * writes it ("40 seconds   ▶▶ 3x"). The timeline runs left to right in every language, so back is
+ * always the left-pointing glyph.
+ */
+internal fun seekLabel(seconds: Long, pace: Float, back: Boolean): String {
+    val total = L.playerSeekSeconds(seconds)
+    if (pace <= 1f) return total
+    val glyph = if (back) "◀◀" else "▶▶"
+    return "$total   $glyph ${TouchPrefs.holdLabel(pace)}"
+}

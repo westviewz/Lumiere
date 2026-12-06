@@ -1,0 +1,47 @@
+name: Desktop check
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: desktop-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  desktop-windows:
+    name: Desktop (Windows)
+    timeout-minutes: 75
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Package and self-test
+        uses: ./.github/actions/desktop-windows
+        with:
+          version: 1.0.1-ci.${{ github.run_number }}
+
+      - name: Upload Windows packages
+        uses: actions/upload-artifact@v7
+        with:
+          name: lumiere-desktop-windows
+          path: dist/*
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Publish desktop test report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: desktop-test-results-windows
+          path: desktop/build/reports/tests/
+          retention-days: 14
+          if-no-files-found: ignore

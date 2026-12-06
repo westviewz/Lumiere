@@ -1,0 +1,283 @@
+package com.lumiere.app.ui.settings
+
+import com.lumiere.app.ui.components.ToastKind
+import android.content.Context
+import android.content.Intent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.min
+import androidx.core.content.FileProvider
+import androidx.tv.material3.Icon
+import androidx.tv.material3.MaterialTheme
+import androidx.tv.material3.Text
+import com.lumiere.app.data.Feedback
+import com.lumiere.app.data.FormFactor
+import com.lumiere.app.data.LogBundle
+import com.lumiere.app.data.LogExport
+import com.lumiere.app.data.LogReport
+import com.lumiere.app.data.NameReport
+import com.lumiere.app.data.SettingsStore
+import com.lumiere.app.data.WatchedStore
+import com.lumiere.app.i18n.L
+import com.lumiere.app.platform.Logger
+import com.lumiere.app.ui.auth.QrCode
+import com.lumiere.app.ui.components.FloatingWindow
+import com.lumiere.app.ui.components.PhonePad
+import com.lumiere.app.ui.components.TmButton
+import com.lumiere.app.ui.components.TmSecondaryButton
+import com.lumiere.app.ui.components.rememberToast
+import com.lumiere.app.ui.i18n.LocalStrings
+import com.lumiere.app.ui.icons.TmIcons
+import com.lumiere.app.ui.theme.Corner
+import com.lumiere.app.ui.theme.Tone
+import com.lumiere.app.ui.theme.floatingSurface
+import java.io.File
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+/**
+ * "Save logs" (CP59), beside "Report a problem": this app's own recent logcat, scrubbed by
+ * [LogExport], in a text file the viewer attaches to the report.
+ *
+ * Saved the way a backup is (see [rememberBackupActions]): through the document picker, so the
+ * viewer chooses where, or straight into the shared Download folder on a TV box that has no
+ * picker. [say] is the toast.
+ */
+@Composable
+internal fun rememberSaveLogs(say: (String) -> Unit): () -> Unit {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    val saver = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument(MIME)) { uri ->
+        if (uri != null) {
+            scope.launch {
+                val saved = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val text = logReport(context)
+                        context.contentResolver.openOutputStream(uri, "wt")!!.use { it.write(text.toByteArray()) }
+                    }.onFailure { Logger.w(TAG, "Logs not written", it) }.isSuccess
+                }
+                say(if (saved) L.logsSaved else L.logsFailed)
+            }
+        }
+    }
+
+    return {
+        val name = LogExport.fileName()
+        val picked = runCatching { saver.launch(name) }
+        if (picked.isFailure) {
+            scope.launch {
+                val place = withContext(Dispatchers.IO) {
+                    runCatching { SharedDownloads.write(context, name, logReport(context), MIME) }
+                        .onFailure { Logger.w(TAG, "Logs not written to Download", it) }
+                        .getOrNull()
+                }
+                say(if (place != null) L.logsSavedTo(place) else L.logsFailed)
+            }
+        }
+    }
+}
+
+/**
+ * "Send logs" on a screen that has gone wrong (an error state, a failed sign in, Telegram out of
+ * reach, the crash question), for the player's error screen too: the same scrubbed file as Save
+ * logs, handed over in the way each device can.
+ *
+ * A phone opens the system share sheet with the file attached, so the viewer picks the mail app,
+ * Telegram or anything else, and nothing leaves until they do. A TV has no share sheet worth the
+ * name and no browser: the file goes into the shared Download folder, and a panel says where and
+ * shows a QR code for a new GitHub issue, to write the report from the phone in the other hand.
+ *
+ * Call it from composition: on a TV the returned action puts that panel up from here.
+ */
+@Composable
+fun rememberSendLogs(): () -> Unit {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val toast = rememberToast()
+    val tv = FormFactor.isTv(context)
+    var savedTo by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
+
+    savedTo?.let { place -> LogsSavedPanel(place, Feedback.issueUrl(feedbackFacts(context)), onClose = { savedTo = null }) }
+
+    return {
+        if (!busy) {
+            busy = true
+            scope.launch {
+                val name = LogExport.fileName()
+                if (tv) {
+                    val place = withContext(Dispatchers.IO) {
+                        runCatching { SharedDownloads.write(context, name, logReport(context), MIME) }
+                            .onFailure { Logger.w(TAG, "Logs not written to Download", it) }
+                            .getOrNull()
+                    }
+                    if (place != null) savedTo = place else toast(L.logsFailed, ToastKind.Error)
+                } else {
+                    val file = withContext(Dispatchers.IO) {
+                        runCatching { shareableLogFile(context, name) }
+                            .onFailure { Logger.w(TAG, "Logs not written for sharing", it) }
+                            .getOrNull()
+                    }
+                    if (file == null || !shareLogFile(context, file)) toast(L.logsFailed, ToastKind.Error)
+                }
+                busy = false
+            }
+        }
+    }
+}
+
+/**
+ * The button an error screen offers beside Try again, saying what it does: "Send logs" on a
+ * phone, where the share sheet comes next, "Save logs" on a TV, where the file is kept. The
+ * quieter of the two buttons, since trying again is still the first thing to do.
+ */
+@Composable
+fun SendLogsButton(modifier: Modifier = Modifier) {
+    val s = LocalStrings.current
+    val send = rememberSendLogs()
+    TmSecondaryButton(onClick = send, modifier = modifier) {
+        Icon(TmIcons.Logs, contentDescription = null, modifier = Modifier.size(20.dp))
+        Spacer(Modifier.width(8.dp))
+        Text(if (FormFactor.isTv(LocalContext.current)) s.logsSave else s.logsSend)
+    }
+}
+
+/**
+ * The report written into `cache/logs/`, the one folder of this app's that the FileProvider hands
+ * out for logs (see `update_paths.xml`). Older ones go first: only the file being shared is kept.
+ */
+private suspend fun shareableLogFile(context: Context, name: String): File {
+    val dir = File(context.cacheDir, "logs").apply { mkdirs() }
+    dir.listFiles()?.forEach { it.delete() }
+    return File(dir, name).apply { writeText(logReport(context)) }
+}
+
+/** The share sheet, with the file and a subject line for a mail app. False if nothing could take it. */
+private fun shareLogFile(context: Context, file: File): Boolean = runCatching {
+    val uri = FileProvider.getUriForFile(context, "${context.packageName}.updates", file)
+    val send = Intent(Intent.ACTION_SEND)
+        .setType(MIME)
+        .putExtra(Intent.EXTRA_STREAM, uri)
+        // For the maintainer, who reads reports in English, like the file's own header.
+        .putExtra(Intent.EXTRA_SUBJECT, "Lumiere logs") // i18n-ok: mail subject for the maintainer
+        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    context.startActivity(
+        Intent.createChooser(send, L.logsSendTitle)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION),
+    )
+}.onFailure { Logger.w(TAG, "Share sheet not opened", it) }.isSuccess
+
+/**
+ * A TV's answer to Send logs: where the file went, and a code for a new GitHub issue to report it
+ * from the phone. Close holds the remote, so an accidental OK only closes it.
+ */
+@Composable
+private fun LogsSavedPanel(place: String, issueUrl: String, onClose: () -> Unit) {
+    val s = LocalStrings.current
+    val close = remember { FocusRequester() }
+    val bitmap by produceState<ImageBitmap?>(initialValue = null, key1 = issueUrl) {
+        value = withContext(Dispatchers.Default) { QrCode.render(issueUrl, QR_PIXELS) }
+    }
+    FloatingWindow(onDismiss = onClose, ignoreRelease = true) {
+        val panel = min(maxWidth - PhonePad.Side * 2, 680.dp)
+        Row(
+            Modifier.width(panel).floatingSurface().padding(28.dp),
+            horizontalArrangement = Arrangement.spacedBy(24.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                Modifier.size(220.dp).clip(RoundedCornerShape(Corner.ExtraLarge)).background(Color.White),
+                contentAlignment = Alignment.Center,
+            ) {
+                bitmap?.let {
+                    // A scanner needs a quiet margin of the code's own white to find it.
+                    Image(it, contentDescription = s.supportQrFor(s.logsReportGithub), modifier = Modifier.fillMaxSize().padding(12.dp))
+                }
+            }
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(s.logsSaved, style = MaterialTheme.typography.headlineSmall, color = Tone.text)
+                Text(s.logsTvSavedBody(place), style = MaterialTheme.typography.bodyLarge, color = Tone.muted)
+                TmButton(onClick = onClose, modifier = Modifier.focusRequester(close)) { Text(s.commonClose) }
+            }
+        }
+    }
+    LaunchedEffect(Unit) { runCatching { close.requestFocus() } }
+}
+
+/**
+ * "Save name check", a hidden developer option: the last chat listing's file names and how they
+ * were read ([NameReport]), written to `name-check/` in this app's own external files folder
+ * (`Android/data/<package>/files`), where a file manager or `adb pull` finds it. Nothing is sent.
+ */
+@Composable
+internal fun rememberSaveNameCheck(say: (String) -> Unit): () -> Unit {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    return {
+        val items = NameReport.lastListing
+        if (items.isEmpty()) {
+            say(L.logsNameReportEmpty)
+        } else {
+            scope.launch {
+                val place = withContext(Dispatchers.Default) {
+                    runCatching {
+                        val folder = java.io.File(context.getExternalFilesDir(null) ?: context.filesDir, "name-check").apply { mkdirs() }
+                        val file = java.io.File(folder, NameReport.fileName(System.currentTimeMillis()))
+                        file.writeText(NameReport.text(items))
+                        file.absolutePath
+                    }.onFailure { Logger.w(TAG, "Name check not written", it) }.getOrNull()
+                }
+                say(if (place != null) L.logsNameReportSaved(place) else L.logsFailed)
+            }
+        }
+    }
+}
+
+/**
+ * The file's text (L5): one bundle of what a bug report needs, built by [LogReport] and
+ * [LogBundle]: the earlier run's crash, the device's facts, the decoders it lists for the last
+ * video's codec, the last playback sessions and marks, the last Playback test, the app's own log
+ * and this process's logcat, every line scrubbed (names this device has seen, ids, phone numbers,
+ * usernames and file names), and the whole under [LogBundle.MAX_BYTES], oldest sessions first out.
+ */
+internal suspend fun logBundle(context: Context): LogBundle.Result {
+    val known = LogExport.knownNames(SettingsStore(context), WatchedStore(context))
+    return withContext(Dispatchers.IO) { LogReport.build(context, known) }
+}
+
+private suspend fun logReport(context: Context): String = logBundle(context).text
+
+private const val MIME = "text/plain"
+private const val TAG = "Logs"
+private const val QR_PIXELS = 560

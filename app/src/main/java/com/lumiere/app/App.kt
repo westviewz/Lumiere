@@ -1,0 +1,443 @@
+package com.lumiere.app
+
+import android.app.Application
+import androidx.annotation.OptIn
+import androidx.media3.common.util.UnstableApi
+import com.lumiere.app.data.AndroidLogSink
+import com.lumiere.app.data.AndroidStorage
+import com.lumiere.app.data.AppLockSession
+import com.lumiere.app.data.ChatGate
+import com.lumiere.app.data.AppLocales
+import com.lumiere.app.data.AppNightMode
+import com.lumiere.app.data.CrashReports
+import com.lumiere.app.data.DownloadRelocation
+import com.lumiere.app.data.LocalDownloads
+import com.lumiere.app.data.NetworkMonitor
+import com.lumiere.app.data.RemoveAfterWatching
+import com.lumiere.app.data.SettingsStore
+import com.lumiere.app.data.Td
+import com.lumiere.app.data.start
+import com.lumiere.app.data.Thumbnails
+import com.lumiere.app.data.trim
+import com.lumiere.app.data.SupportReminder
+import com.lumiere.app.data.Updates
+import com.lumiere.app.data.configureForAndroid
+import com.lumiere.app.data.WatchCache
+import com.lumiere.app.data.WatchedStore
+import com.lumiere.app.i18n.Translator
+import com.lumiere.app.ui.onboarding.SetupChoice
+import com.lumiere.app.ui.onboarding.SetupImages
+import com.lumiere.app.online.MetadataCache
+import com.lumiere.app.online.MetadataStore
+import com.lumiere.app.online.OnlineMetadata
+import com.lumiere.app.platform.Logger
+import com.lumiere.app.player.PlayerActivity
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import com.lumiere.app.online.OnlineSubtitles
+import com.lumiere.app.online.OnlineSubtitlesStore
+import com.lumiere.app.online.SubtitleCache
+
+class App : Application() {
+
+    // The player activity is Media3 unstable API; priming its orientation is only a static call.
+    @OptIn(UnstableApi::class)
+    override fun onCreate() {
+        super.onCreate()
+        // The layout switch's own process only reopens the app (HX78): nothing to start there.
+        if (FormRestart.inRestartProcess(this)) return
+        // Before that: two crashes in a row soon after opening make this start a safe one (SafeMode).
+        com.lumiere.app.data.SafeMode.watch(this)
+        val safe = com.lumiere.app.data.SafeMode.active
+        // First of all, so a crash anywhere below is written down for the next start to offer.
+        CrashReports.watch(this)
+        // Before anything reads them: a television trades looks for speed (see [Motion.television]).
+        com.lumiere.app.ui.theme.Motion.television = com.lumiere.app.data.FormFactor.isTv(this)
+        com.lumiere.app.data.SettingsDefaults.evenVolume = !com.lumiere.app.data.FormFactor.isTv(this)
+        // The shared code logs through a facade; on Android it goes to logcat as it always has.
+        Logger.sink = AndroidLogSink
+        // And into the app's own log file (L4), written off the main thread; the file only starts when a line arrives.
+        com.lumiere.app.data.AppLog.install(
+            this, AndroidLogSink, BuildConfig.BUILD_TYPE, BuildConfig.VERSION_NAME,
+            SettingsStore(this).detailedLogs, backgroundScope,
+        )
+        if (safe) Logger.w("tm-safe", "Safe mode: the last two runs crashed soon after opening, so Home and the background loading are off for this run")
+        // A run that stays up this long ends a loop: the next start is an ordinary one.
+        backgroundScope.launch {
+            delay(com.lumiere.app.data.CrashLoop.EARLY_MS)
+            com.lumiere.app.data.SafeMode.stayedUp()
+        }
+        // Why this device got the TV or the phone layout, for a generic box's report (HX78).
+        Logger.i("tm-form", com.lumiere.app.data.FormFactor.describe(this))
+        // The Continue watching widget's receiver is off on a television, on elsewhere (one cheap read, no write when it is right).
+        if (!safe) backgroundScope.launch { com.lumiere.app.widget.WidgetAvailability.sync(this@App) }
+        // A background job or a view model's job that throws is logged and reported (with the
+        // switch on), never the end of the process (HX10).
+        com.lumiere.app.platform.JobFailures.report = CrashReports::handled
+        // The clock Home's first paint is timed against (adb logcat -s tm-perf).
+        com.lumiere.app.data.PerfLog.processStart
+        Updates.configureForAndroid(this)
+        Updates.enabled = BuildConfig.UPDATE_CHECK
+        SupportReminder.enabled = false
+        // The UI language: the Settings choice, else the system's list, else English. Before the
+        // promo return, so the screenshot fixture speaks whatever the emulator is set to. Only a
+        // debug build may pick the en-XA pseudo-locale.
+        Translator.pseudoEnabled = BuildConfig.DEBUG
+        // Android 13 and later also keep a per-app language of their own, which AppLocales holds
+        // in step with this one in both directions.
+        backgroundScope.launch {
+            val store = SettingsStore(this@App)
+            AppLocales.adopt(this@App, store.language.first())?.let { store.setLanguage(it) }
+            store.language.collect { saved ->
+                Translator.select(saved, AppLocales.system(this@App))
+                AppLocales.apply(this@App, saved)
+                // The chosen language's locale data, loaded here rather than in a frame.
+                runCatching { Translator.messages.formatter.warmUp() }
+            }
+        }
+        // The chosen theme as Android's night mode for this app (Android 12 and later, WP-44): the resources
+        // Android picks before Compose runs follow the choice, not only the system's setting.
+        backgroundScope.launch {
+            SettingsStore(this@App).themeChoice.collect { AppNightMode.apply(this@App, it) }
+        }
+        // The system's first load of a locale's data (numbers, dates) is heavy, and on a 1 GB
+        // television a frame that did it on the main thread was caught waiting on a garbage
+        // collection long enough for an ANR (Sentry 156073936, HX2). The device's own locale (what
+        // String.format and the platform's views use) and the UI language are loaded here, off
+        // the main thread, once; the first frames then find them in the platform's cache.
+        backgroundScope.launch {
+            runCatching {
+                val began = System.nanoTime()
+                String.format(java.util.Locale.getDefault(), "%d %.1f", 1, 1.5)
+                java.text.DateFormat.getDateInstance(java.text.DateFormat.MEDIUM).format(java.util.Date())
+                Translator.messages.formatter.warmUp()
+                // Next to Home's first paint in the same log (adb logcat -s tm-perf).
+                com.lumiere.app.data.PerfLog.mark("locale data warmed", began)
+                com.lumiere.app.data.PerfLog.sinceStart("locale data warmed")
+            }
+        }
+        // A card in focus or under the finger warms its stream, unless the file is whole here
+        // already (a download, the watch cache) or is pieces played joined. Not on a television:
+        // moving the focus along a row there started two video downloads ahead of every poster
+        // and thumbnail, and on the TV sticks and boxes the pictures stopped arriving (1.28.0).
+        // Pressing Play still warms its own video at once ([MainActivity]'s playNow).
+        val focusWarms = !com.lumiere.app.data.FormFactor.isTv(this)
+        // The cards then leave out their focus watcher and timer altogether (warmUpOnIntent).
+        com.lumiere.app.data.PlaybackWarmup.onIntent = focusWarms
+        com.lumiere.app.data.PlaybackWarmup.warmer = com.lumiere.app.data.PlaybackWarmup.Warmer { item ->
+            if (!focusWarms || item.isJoined || item.fileId <= 0 || item.locality == com.lumiere.app.data.MediaItem.Locality.Downloaded) return@Warmer
+            backgroundScope.launch {
+                val local = runCatching { com.lumiere.app.data.Td.localFileAvailability(item.fileId) }.getOrNull()
+                // From its saved place, if it has one: where Continue watching opens it.
+                if (local != com.lumiere.app.data.LocalFileAvailability.Complete) {
+                    com.lumiere.app.player.StreamWarmup.warm(item) { SettingsStore(this@App).resumeStartFor(item) }
+                }
+            }
+        }
+        // The stream warm-up stays out of "Save mobile data" on a metered line, whatever asks for
+        // it, and in Low storage mode brings the head and the index only
+        // ([com.lumiere.app.player.StreamWarmup]).
+        backgroundScope.launch {
+            val store = SettingsStore(this@App)
+            val tv = com.lumiere.app.data.FormFactor.isTv(this@App)
+            kotlinx.coroutines.flow.combine(store.lowStorageMode, store.saveMobileData) { low, save -> low to save }
+                .collect { (low, save) ->
+                    val saving = com.lumiere.app.data.MeteredPolicy.saveMobileDataInForce(save, tv)
+                    com.lumiere.app.player.StreamWarmup.lowStorage = { low }
+                    com.lumiere.app.player.StreamWarmup.allowed = { !(saving && NetworkMonitor.metered.value) }
+                }
+        }
+        // Lighter pictures and Reduce motion (CP68), from the stored choice and whenever it changes.
+        // Before the promo return, so the fixture shows a screen as a low-end device draws it.
+        backgroundScope.launch {
+            val store = SettingsStore(this@App)
+            // First, so the first frame finds the interface size without reading the file itself.
+            launch { runCatching { com.lumiere.app.ui.theme.primeUiScale(store.uiScale.first()) } }
+            launch { store.lighterPictures.collect { Thumbnails.light = it } }
+            launch { store.reduceMotion.collect { com.lumiere.app.ui.theme.Motion.reduced = it } }
+            // "Vibrate on tap" covers the app's toggles as well as the player's.
+            launch { store.touchPrefs.collect { com.lumiere.app.ui.components.Micro.haptics = it.haptics } }
+        }
+        // The setup's pictures are this app's drawables, which the shared :ui code cannot name.
+        SetupImages.drawable = ::setupDrawable
+        // The PIN's waits run on time since boot, deep sleep included, which no date setting moves.
+        com.lumiere.app.data.PinClock.source = { android.os.SystemClock.elapsedRealtime() }
+        // Before anything else that could throw: a crash reporter that starts after the crash is
+        // worth nothing. It reads one flag off the disk on a background thread and stays inert
+        // unless that flag is true, so no SDK is initialised and no endpoint is contacted on a
+        // device where the viewer has not asked for this. Before the promo return too, which has
+        // no Telegram in it, so the crash question can be tried in the fixture (CP102c), and the
+        // review always runs, since MainActivity may be holding its shell back for its answer.
+        if (CrashReports.available) {
+            backgroundScope.launch {
+                val enabled = runCatching { SettingsStore(this@App).crashReportsNow() }.getOrDefault(false)
+                runCatching { CrashReports.start(this@App, enabled) }
+                runCatching { CrashReports.review(this@App, enabled) }
+            }
+        }
+        // The isolated screenshot fixture must never open TDLib or touch a Telegram account.
+        // BuildConfig is variant-specific, and the promo package is never part of a release APK.
+        if (BuildConfig.APPLICATION_ID.endsWith(".promo")) return
+        // Where downloads go (HX26): mirrored into a plain var so resolving a download's folder
+        // never waits on a DataStore read, then an unfinished move from an earlier run (a kill, a
+        // crash) is picked up and finished before the viewer could notice it never was.
+        AndroidStorage.appContext = this
+        backgroundScope.launch {
+            val settings = SettingsStore(this@App)
+            launch { settings.downloadRoot.collect { AndroidStorage.currentRoot = it } }
+            AndroidStorage.currentRoot = settings.downloadRootNow()
+            DownloadRelocation.resumePending(this@App, settings)
+        }
+        // The kids lock (CP57), read once here for every list of chats in the process.
+        ChatGate.follow(SettingsStore(this))
+        // The chats the viewer added (HX27), read once here for every list that browses.
+        com.lumiere.app.data.AddedChats.follow(SettingsStore(this))
+        // The viewer's corrections to names and groups, read once here for every screen that
+        // arranges a chat.
+        com.lumiere.app.data.VideoCorrections.follow(SettingsStore(this))
+        // "Wrong title?" (N1): the one sender a process has, none without an inbox address in the
+        // build. The pairs that waited for a connection are tried once, a minute after a normal start.
+        com.lumiere.app.data.TitleReports.install(SettingsStore(this).titleLedger, BuildConfig.LOG_UPLOAD_URL)
+        if (!safe) com.lumiere.app.data.TitleReports.flushSoon()
+        // "Report a problem" and "Request a feature" written in the app (HX64), to the same inbox,
+        // with the scrubbed log bundle when the viewer ticks it. A report that waited is tried once.
+        com.lumiere.app.data.FeedbackReports.install(SettingsStore(this).feedbackDraft, BuildConfig.LOG_UPLOAD_URL) {
+            com.lumiere.app.ui.settings.logBundle(this).text
+        }
+        if (!safe) com.lumiere.app.data.FeedbackReports.flushSoon()
+        // "Ask when the app opens": the app is opened again once its last activity has left the
+        // screen. Counted across activities, so the player starting in front of the browse screen
+        // (and the browse screen stopping behind it) does not count as leaving.
+        registerActivityLifecycleCallbacks(LockOnLeave())
+        // Online subtitles: the build's OpenSubtitles key, the viewer's account in private files,
+        // and the cache under the app's cache. A build without a key gets an instance that says
+        // so (inBuild false), and nothing of the feature is drawn.
+        OnlineSubtitles.current = OnlineSubtitles(
+            apiKey = BuildConfig.OPENSUBTITLES_API_KEY,
+            msoneKey = BuildConfig.MSONE_GATEWAY_KEY,
+            store = OnlineSubtitlesStore(java.io.File(filesDir, "online/account.properties")),
+            cache = SubtitleCache(java.io.File(cacheDir, "online-subtitles")),
+            appVersion = BuildConfig.VERSION_NAME,
+            // The picks are small and kept under files, not cache: the system may clear a cache (HX25).
+            picks = com.lumiere.app.online.SubtitlePicks(java.io.File(filesDir, "online/picks.json")),
+        ).also { online -> backgroundScope.launch { runCatching { online.cache.prune() } } }
+        // Sized against this device's heap before anything is cached. A stick and a phone are an
+        // order of magnitude apart, and one fixed figure is wrong for both.
+        val memory = (getSystemService(ACTIVITY_SERVICE) as android.app.ActivityManager).memoryClass
+        Thumbnails.sizeFor(memory)
+        // Posters and overviews: the build's TMDB key, the switches in private files, the answers
+        // and pictures under the app's cache. Off until the viewer turns it on in Settings.
+        // Home as it was last built, read now so its first frame finds it in memory (HomeCache).
+        com.lumiere.app.data.HomeCache.file = java.io.File(filesDir, "home/home-cache.json")
+        if (!safe) backgroundScope.launch { runCatching { com.lumiere.app.data.HomeCache.preload() } }
+        // And the chats opened most recently, so a cold start opens one of them at once (PageQueries).
+        com.lumiere.app.data.PageQueries.store = com.lumiere.app.data.ChatGridDisk(java.io.File(filesDir, "home/chat-grids.json"))
+        if (!safe) backgroundScope.launch { runCatching { com.lumiere.app.data.PageQueries.preload() } }
+        // Every store that keeps a profile's data is open now (HX88, review LOW 1): the first sweep
+        // of a removed profile's folders may clear its keys and cache files from all of them.
+        SettingsStore(this)
+        com.lumiere.app.data.WatchedStore(this)
+        com.lumiere.app.data.BookmarkStore(this)
+        com.lumiere.app.data.Accounts.storesRegistered()
+        // A profile's PIN (HX88): locked again on a switch, the app lock and a long absence, and
+        // then its cards come off the TV's home screen, so nothing of it shows outside the app.
+        com.lumiere.app.data.ProfileUnlock.install()
+        // Every notification and the cast's media session follow the open profile's lock (HX88).
+        com.lumiere.app.data.ProfileNotifications.follow(this, backgroundScope)
+        // Its first value too: a cold start with the profile already locked (the process was
+        // killed) clears what an earlier run left on the launcher.
+        // The launcher's last chat shortcut follows the same lock (WP-42): off the moment anything hides it.
+        if (!com.lumiere.app.data.FormFactor.isTv(this)) com.lumiere.app.data.LauncherShortcuts.follow(this, backgroundScope)
+        if (com.lumiere.app.data.FormFactor.isTv(this)) {
+            com.lumiere.app.data.OutsideSurfaces.follow(backgroundScope) {
+                runCatching { com.lumiere.app.data.TvChannelsPublisher.clearPrograms(this@App) }
+                runCatching { com.lumiere.app.data.WatchNextPublisher.clearAll(this@App) }
+            }
+        }
+        OnlineMetadata.current = OnlineMetadata(
+            buildKey = BuildConfig.TMDB_API_KEY,
+            store = MetadataStore(java.io.File(filesDir, "online/metadata.properties")),
+            cache = MetadataCache(java.io.File(cacheDir, "online-metadata")),
+            appVersion = BuildConfig.VERSION_NAME,
+            omdbKey = BuildConfig.OMDB_API_KEY,
+        ).also { metadata -> if (!safe) backgroundScope.launch { runCatching { metadata.warmUp() }; runCatching { metadata.cache.prune() } } }
+        // The intros the viewer marked in the player, kept here and sent nowhere.
+        com.lumiere.app.online.UserSkipMarks.open(com.lumiere.app.online.FileSkipMarks(java.io.File(filesDir, "online/skip-marks.json")))
+        Thumbnails.connectivity = NetworkMonitor
+        // Resume on other devices (ResumeSync): the shared watched file, the line's metered state for
+        // Save mobile data, and whether this is a TV, where that switch holds nothing back.
+        com.lumiere.app.data.ResumeSync.install(
+            watched = com.lumiere.app.data.WatchedStore(this),
+            connectivity = NetworkMonitor,
+            television = com.lumiere.app.data.FormFactor.isTv(this),
+            appVersion = BuildConfig.VERSION_NAME,
+            bookmarks = com.lumiere.app.data.BookmarkStore(this),
+            lowEnd = (getSystemService(android.content.Context.ACTIVITY_SERVICE) as? android.app.ActivityManager)?.isLowRamDevice == true,
+        )
+        NetworkMonitor.start(this)
+        // TDLib takes a moment to open its database; starting here means the login screen is
+        // already showing a QR code by the time the user has finished reading the first line.
+        Td.start(this)
+        // Which pictures this device plays smoothly (HX2): the copy chooser and the player ask it.
+        com.lumiere.app.player.DeviceDecode.start(this)
+        // Which way up the player opens, fetched now so it is in hand before anybody reaches a
+        // video. The player has to set its orientation before it lays anything out, which leaves
+        // no room for a disk read there. Anyone quick enough to beat this gets the default.
+        backgroundScope.launch {
+            runCatching {
+                PlayerActivity.primeOrientation(SettingsStore(this@App).screenOrientationNow())
+            }
+        }
+        // Settings, Playback, Advanced, frame-rate matching: followed for the life of the process, so
+        // the player (which cannot wait for a disk read) and a backup restore both see the setting.
+        backgroundScope.launch {
+            runCatching { SettingsStore(this@App).frameRateMatching.collect { com.lumiere.app.player.FrameRateMatch.enabled = it } }
+        }
+        // "Remove after watching". Here, for the life of the process, rather than on a screen or in
+        // the player: a video is marked watched from the grid, from the player's own button and by
+        // the player reaching the end, and all three write the one list this reads.
+        backgroundScope.launch {
+            val settings = SettingsStore(this@App)
+            RemoveAfterWatching(
+                enabled = settings.removeAfterWatching,
+                watched = WatchedStore(this@App).watched,
+                downloads = { settings.downloadsNow() },
+                delete = { LocalDownloads.deleteAnyKind(settings, it) },
+            ).run()
+        }
+        // Smart downloads (WP-83): the next episodes of the shows that asked, on a mark, a network
+        // change or a switch; nothing by itself, and not in safe mode. Phone and tablet only for
+        // now: a TV has no switch for it, so a phone's list restored there keeps nothing.
+        if (!safe && !com.lumiere.app.data.FormFactor.isTv(this)) runCatching { com.lumiere.app.ui.browse.KeepNextDownloads.start(this) }
+        // The checks a phone makes while the app is closed (new videos in starred chats, the
+        // sponsor reminder), scheduled or cancelled to match the settings.
+        if (!safe) backgroundScope.launch { runCatching { com.lumiere.app.data.BackgroundChecks.schedule(this@App) } }
+        // The Continue watching home screen widget (phone only), kept current while the app runs and
+        // a widget is placed: at most one redraw a minute, nothing read with none placed.
+        if (!safe) com.lumiere.app.widget.ContinueWidgetFollower.start(this, backgroundScope)
+        // Kept off the launch path: the storage ceiling is about tomorrow's disk, not this frame,
+        // and TDLib has a database to open first. Waits for an authorized session, so on a device
+        // nobody has signed into yet it never runs.
+        backgroundScope.launch {
+            Td.awaitAuthorizedSession()
+            delay(CACHE_TRIM_DELAY_MS)
+            Td.trimStorage()
+            // The videos, which the trim above cannot touch because it cannot tell a download
+            // from a cache. This can. See [WatchCache.sweep].
+            runCatching { WatchCache.sweep(this@App) }
+        }
+    }
+
+    /** Locks [AppLockSession] when no activity of this app is started any more. */
+    private class LockOnLeave : ActivityLifecycleCallbacks {
+        private var started = 0
+
+        override fun onActivityStarted(activity: android.app.Activity) {
+            // Back after more than a minute away: the open profile's PIN is asked again (HX88).
+            if (started == 0) com.lumiere.app.data.ProfileUnlock.onForeground()
+            started++
+            inFront = true
+            // The automatic update's wait for an idle app is called off (HX5).
+            com.lumiere.app.data.AutoUpdater.onForeground()
+            // Back in view: TDLib reopens a line it lost in the background at once (Td).
+            Td.onForegroundChanged(true)
+            // A sync held back while the app was away (a low end device) goes on now.
+            com.lumiere.app.data.ResumeSync.setForeground(true)
+        }
+
+        override fun onActivityStopped(activity: android.app.Activity) {
+            started = (started - 1).coerceAtLeast(0)
+            inFront = started > 0
+            // A rotation stops and starts the same activity; it is not the app being left.
+            if (started == 0 && !activity.isChangingConfigurations) {
+                com.lumiere.app.data.ProfileUnlock.onBackground()
+                AppLockSession.lock()
+                // Settings' gate, and what a PIN was given for, go whatever the lock's options
+                // (SEC-03): with "ask when the app opens" off the lock above changes nothing.
+                com.lumiere.app.data.SettingsUnlock.appLeft()
+                Td.onForegroundChanged(false)
+                com.lumiere.app.data.ResumeSync.setForeground(false)
+                // With "Install updates by itself" on, one look a few minutes from now (HX5).
+                com.lumiere.app.data.AutoUpdater.onBackground(activity.applicationContext)
+            }
+        }
+
+        override fun onActivityCreated(activity: android.app.Activity, savedInstanceState: android.os.Bundle?) = Unit
+        override fun onActivityResumed(activity: android.app.Activity) = Unit
+        override fun onActivityPaused(activity: android.app.Activity) = Unit
+        override fun onActivitySaveInstanceState(activity: android.app.Activity, outState: android.os.Bundle) = Unit
+        override fun onActivityDestroyed(activity: android.app.Activity) = Unit
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        // The bitmap cache gives back without losing anything. On a low-end device (2 GB phone,
+        // 1 GB stick) all of it from RUNNING_LOW up, with the answers kept for Home's shelves and
+        // the chat grids that nobody asked for in the last minute ([com.lumiere.app.data.MemoryTrim]);
+        // what is on screen stays, and the rest is asked again when next needed.
+        val lowEnd = com.lumiere.app.data.LowEndProbe.isLowEnd(this)
+        Thumbnails.trim(level, lowEnd)
+        if (com.lumiere.app.data.MemoryTrim.of(level, lowEnd).dropIdleQueries) {
+            runCatching {
+                com.lumiere.app.data.PageQueries.cache.dropIdle(com.lumiere.app.data.MemoryTrim.IDLE_QUERY_MS)
+                com.lumiere.app.data.ChatVideoCount.forgetExpired()
+            }
+        }
+        // The system running short while the app is in front is the struggle the one-time hint
+        // is for (CP68); the shell decides whether there is anything to offer.
+        if (level == TRIM_MEMORY_RUNNING_LOW || level == TRIM_MEMORY_RUNNING_CRITICAL) {
+            com.lumiere.app.data.DeviceFitHint.raise()
+        }
+    }
+
+    companion object {
+        /**
+         * For work that has to finish even as a screen is going away (saving where playback
+         * stopped, trimming the cache), where a lifecycle scope would be cancelled too early.
+         */
+        val backgroundScope: CoroutineScope = com.lumiere.app.platform.Background.scope
+
+        /**
+         * Whether one of this app's activities is on screen, for the background checks: a new
+         * videos or sponsor notification is not posted over the app itself.
+         */
+        @Volatile
+        var inFront: Boolean = false
+            private set
+
+        /** Long enough to be past the first screen and whatever it wanted off the disk. */
+        private const val CACHE_TRIM_DELAY_MS = 20_000L
+    }
+}
+
+/**
+ * The picture of a setup answer: a cropped, marked shot of the part of the app it changes. A
+ * television gets its own (dark, as a television mostly is); a phone gets light or dark to match
+ * the theme. The storage step draws its own picture, so it has none.
+ */
+private fun setupDrawable(choice: SetupChoice, tv: Boolean, dark: Boolean): Int = when (choice) {
+    SetupChoice.PostersOn -> when {
+        tv -> R.drawable.setup_posters_on_tv
+        dark -> R.drawable.setup_posters_on_dark
+        else -> R.drawable.setup_posters_on
+    }
+    SetupChoice.PostersOff -> when {
+        tv -> R.drawable.setup_posters_off_tv
+        dark -> R.drawable.setup_posters_off_dark
+        else -> R.drawable.setup_posters_off
+    }
+    SetupChoice.KeepWhilePlaying, SetupChoice.LowStorage, SetupChoice.SaveData, SetupChoice.NoLimits,
+    SetupChoice.ApplyRecommended, SetupChoice.NotNow -> 0
+    SetupChoice.FullQuality -> when {
+        tv -> R.drawable.setup_performance_full_tv
+        dark -> R.drawable.setup_performance_full_dark
+        else -> R.drawable.setup_performance_full
+    }
+    SetupChoice.Lighter -> when {
+        tv -> R.drawable.setup_performance_lighter_tv
+        dark -> R.drawable.setup_performance_lighter_dark
+        else -> R.drawable.setup_performance_lighter
+    }
+}

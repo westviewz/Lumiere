@@ -1,0 +1,1439 @@
+package com.lumiere.app.ui.browse
+
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.lumiere.app.data.ChatRepository
+import com.lumiere.app.data.ChatSummary
+import com.lumiere.app.data.FeedLane
+import com.lumiere.app.data.FeedMerge
+import com.lumiere.app.data.MediaCursors
+import com.lumiere.app.data.MediaPage
+import com.lumiere.app.data.HomeCache
+import com.lumiere.app.data.HomeLayout
+import com.lumiere.app.data.HomeRow
+import com.lumiere.app.data.HomeRows
+import com.lumiere.app.data.LocalFileAvailability
+import com.lumiere.app.data.MediaItem
+import com.lumiere.app.data.NewEpisode
+import com.lumiere.app.data.NewEpisodes
+import com.lumiere.app.data.ResumeRecord
+import com.lumiere.app.data.SettingsStore
+import com.lumiere.app.data.ShowReached
+import com.lumiere.app.data.SizeFilter
+import com.lumiere.app.data.SplitPieces
+import com.lumiere.app.data.Td
+import com.lumiere.app.data.WatchedRecord
+import com.lumiere.app.data.WorkStatus
+import com.lumiere.app.data.Failures
+import androidx.compose.runtime.LaunchedEffect
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.asCoroutineDispatcher
+import com.lumiere.app.data.WatchLaterRecord
+import kotlinx.coroutines.flow.filterNot
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.Flow
+import com.lumiere.app.data.batched
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+
+/** Where Home's videos come from: Telegram in the app, a fixture in the promo build and the tests. */
+interface HomeSource {
+    /** A starred chat's newest videos, newest first. */
+    suspend fun chatMedia(chatId: Long): List<MediaItem>
+
+    /**
+     * [chatMedia], and whether that reached the chat's oldest video. A source that cannot tell says
+     * it did, so a row only offers "See all" for what it can show is there.
+     */
+    suspend fun chatMediaPage(chatId: Long): Pair<List<MediaItem>, Boolean> = chatMedia(chatId) to true
+
+    /**
+     * [chatMediaPage], with where its read stopped ([FeedLane]: the cursors and the oldest date
+     * read), so a See all page can read on from there. A source that cannot tell leaves the lane
+     * null, and the page starts that chat from its newest video again.
+     */
+    suspend fun chatMediaRead(chatId: Long): Pair<List<MediaItem>, FeedLane?> {
+        val (items, ended) = chatMediaPage(chatId)
+        return items to if (ended) FeedLane(chatId, oldest = items.minOfOrNull { it.date }, done = true) else null
+    }
+
+    /** One page of [chatId]'s videos from [cursors], newest first, for a See all page reading on. */
+    suspend fun chatMediaFrom(chatId: Long, cursors: MediaCursors): MediaPage =
+        MediaPage(emptyList(), cursors, endReached = true)
+
+    /**
+     * One page of [chatId]'s videos and documents that Telegram matches to [query], from [cursors],
+     * for finding the rest of a video cut into pieces that Home's window of the chat cut short
+     * ([SplitPieces.missingFrom]). Null where a source cannot search.
+     */
+    suspend fun searchPage(chatId: Long, topicId: Int, query: String, cursors: MediaCursors): MediaPage? = null
+
+    /** The newest videos across every chat. */
+    suspend fun recentMedia(): List<MediaItem>
+
+    /** The video behind a Continue watching record, for its picture; null when Telegram has no answer. */
+    suspend fun mediaItem(chatId: Long, messageId: Long): MediaItem?
+
+    /** Whether [item]'s file is whole on this device now, rather than when it was fetched. */
+    suspend fun wholeOnDevice(item: MediaItem): Boolean = item.onDevice
+
+    /** The chats whose videos changed while Home is open, a window at a time. None by default. */
+    fun changedChats(): Flow<Set<Long>> = emptyFlow()
+
+    /** Asks for [chatId]'s new posts as they happen until the handle is closed; null where nothing follows them. */
+    suspend fun follow(chatId: Long): AutoCloseable? = null
+
+    /**
+     * A show's newest videos in [chatId], found by [query] and kept to the forum topic [messageId]
+     * (an episode the viewer watched) was posted in, newest first: one small search, for New
+     * episodes. None by default.
+     */
+    suspend fun showMedia(chatId: Long, messageId: Long, query: String): List<MediaItem> = emptyList()
+
+    /**
+     * [ids] as the chat list draws them, read one by one from what TDLib already knows (Saved
+     * Messages' among them when asked for): Home's own way to its starred and found chats while
+     * the chat list is still on its way. None by default.
+     */
+    suspend fun chatSummaries(ids: Collection<Long>): List<ChatSummary> = emptyList()
+}
+
+/** How Home reads one chat for its row: a page or a few, shared by Telegram's source and the synthetic account in the tests. */
+object HomeReads {
+    /**
+     * Per search, three searches a chat: room for a row of ten after the size limits and a show
+     * folding several episodes into one tile, and a fraction of a full grid page.
+     */
+    const val CHAT_PAGE = 20
+
+    /** The most pages Home reads of one chat for its rows. */
+    const val HOME_PAGES = 4
+
+    /**
+     * Telegram's first answer is often short of the page asked for (Saved Messages gave 8 of 20
+     * with more to come), so the next pages are read until a row's worth has come, the chat runs
+     * out, or [HOME_PAGES] were read: a show a few uploads down was missing.
+     */
+    suspend fun read(chatId: Long, page: suspend (MediaCursors) -> MediaPage): Pair<List<MediaItem>, FeedLane> {
+        val items = ArrayList<MediaItem>()
+        var lane = FeedLane(chatId)
+        repeat(HOME_PAGES) {
+            val next = page(lane.cursors)
+            items += next.items
+            lane = FeedMerge.advance(listOf(lane), chatId, next).single()
+            if (lane.done || items.size >= CHAT_PAGE) return items to lane
+        }
+        return items to lane
+    }
+}
+
+/** The signed in account, through TDLib. */
+object TdHomeSource : HomeSource {
+    private suspend fun repository() = ChatRepository(Td.awaitAuthorizedSession().client)
+
+    override suspend fun chatMedia(chatId: Long): List<MediaItem> =
+        repository().mediaPage(chatId, pageSize = HomeReads.CHAT_PAGE).items
+
+    override suspend fun chatMediaPage(chatId: Long): Pair<List<MediaItem>, Boolean> =
+        chatMediaRead(chatId).let { (items, lane) -> items to (lane?.done == true) }
+
+    override suspend fun chatMediaRead(chatId: Long): Pair<List<MediaItem>, FeedLane?> {
+        val repository = repository()
+        return HomeReads.read(chatId) { cursors -> repository.mediaPage(chatId, cursors, pageSize = HomeReads.CHAT_PAGE) }
+    }
+
+    override suspend fun chatMediaFrom(chatId: Long, cursors: MediaCursors): MediaPage =
+        repository().mediaPage(chatId, cursors, pageSize = MORE_PAGE)
+
+    override suspend fun searchPage(chatId: Long, topicId: Int, query: String, cursors: MediaCursors): MediaPage =
+        repository().mediaPage(chatId, cursors, query = query, topicId = topicId)
+
+    override suspend fun recentMedia(): List<MediaItem> = repository().recentMedia()
+
+    override suspend fun mediaItem(chatId: Long, messageId: Long): MediaItem? =
+        repository().mediaItem(chatId, messageId)
+
+    override suspend fun wholeOnDevice(item: MediaItem): Boolean =
+        Td.localFileAvailability(item.fileId) == LocalFileAvailability.Complete
+
+    override suspend fun chatSummaries(ids: Collection<Long>): List<ChatSummary> {
+        val repository = repository()
+        // Saved Messages too: Home always reads it, chat list or not.
+        val wanted = (ids + Td.myId()).filter { it != 0L }.distinct()
+        return kotlinx.coroutines.coroutineScope {
+            wanted.chunked(SUMMARY_CHUNK).flatMap { chunk ->
+                chunk.map { id -> async { runCatching { repository.summary(id) }.getOrNull() } }.awaitAll().filterNotNull()
+            }
+        }
+    }
+
+    override fun changedChats(): Flow<Set<Long>> =
+        // Not for every message edited into text: a busy group edits all day, and each would be a
+        // search of that chat. A row showing a video edited away catches up at the next refresh.
+        Td.videoChanges.filterNot { it is com.lumiere.app.data.VideoChange.Removed && it.byEdit }.batched(LIVE_WINDOW_MS).map { batches -> batches.mapTo(HashSet()) { it.chatId } }
+
+    override suspend fun follow(chatId: Long): AutoCloseable? {
+        Td.awaitAuthorizedSession()
+        return Td.watchChat(chatId)
+    }
+
+    override suspend fun showMedia(chatId: Long, messageId: Long, query: String): List<MediaItem> {
+        val repository = repository()
+        // In a group with topics the show is looked for in its own topic, as the player does, or
+        // another section's "Lecture 12" would pass for the next one of this course.
+        val topic = runCatching { repository.topicOf(chatId, messageId) }.getOrDefault(0)
+        return repository.mediaPage(chatId, query = query, pageSize = SHOW_PAGE, topicId = topic).items
+    }
+
+    /** Chats read from TDLib's memory at once for [chatSummaries]. */
+    private const val SUMMARY_CHUNK = 16
+
+    /** Per search, for a show in progress: what arrived since a visit is the newest handful. */
+    private const val SHOW_PAGE = 10
+
+    /** Longer than a grid's: a row fetched again is a search, and Home has several rows to keep. */
+    private const val LIVE_WINDOW_MS = 3_000L
+
+    /** Per search when a See all page reads on: a grid's page, as a chat's own grid reads. */
+    private const val MORE_PAGE = 40
+}
+
+/**
+ * Home's videos, fetched a row at a time as the rows come on screen.
+ *
+ * Nothing is asked for up front: a row asks with [request] when the lazy list first composes it,
+ * so somebody with thirty starred chats pays for the three on screen, and a 1 GB television is
+ * never holding thirty pages of thumbnails at once. At most [PARALLEL] fetches run together.
+ *
+ * What arrives is kept for the life of the screen, so scrolling back up does not ask again;
+ * [refresh] starts over.
+ */
+class HomeViewModel(
+    private val source: HomeSource = TdHomeSource,
+    /** The size limits from Settings, applied as in a chat's grid; read per fetch so a change lands on refresh. */
+    private val sizeLimits: suspend () -> Pair<Long, Long> = { SizeFilter.DEFAULT_MIN to SizeFilter.DEFAULT_MAX },
+    /** Where the shows in progress and their new episodes are worked out: off the main thread. */
+    private val work: kotlin.coroutines.CoroutineContext = Dispatchers.Default,
+    /**
+     * Whether Home is drawn from [HomeCache] and written back to it. Off in the tests and the
+     * promo build, whose sources are fixtures.
+     */
+    private val cached: Boolean = false,
+    /**
+     * True while a video plays (the Android app's player): Home's own refetches, set off by a
+     * post in one of its chats or by the line coming back, wait until it is false, so they never
+     * compete with playback for the line and a weak CPU. Coming back from the player refreshes
+     * Home anyway ([refreshIfStale]).
+     */
+    private val busy: () -> Boolean = { false },
+    /** Where the Cached badges are read off the disk again ([refreshLocalAvailability]): off the main thread. */
+    private val disk: kotlin.coroutines.CoroutineContext = Dispatchers.IO,
+    /** Whether Telegram is reachable: coming back asks again for the rows that failed. */
+    private val connected: Flow<Boolean> = Td.connected,
+    /** Milliseconds that only go forward, for the budgets' pauses; the tests pass their virtual clock. */
+    private val clock: () -> Long = { System.nanoTime() / 1_000_000 },
+) : ViewModel(com.lumiere.app.platform.JobFailures.viewModelScope("Home")) {
+
+    /**
+     * Every TDLib fetch Home makes, run to a budget ([HomeFetches]). Declared ahead of `init`,
+     * whose collectors use it.
+     */
+    private val fetches = HomeFetches(viewModelScope, PARALLEL, clock)
+
+    /**
+     * True when Home has been waiting a few seconds with nothing coming back: Home shows what it
+     * has (no placeholders for rows still out) and offers Refresh, and what failed is asked again.
+     */
+    val stalled: StateFlow<Boolean> = fetches.stalled
+
+    /**
+     * False while Home is not on screen: Home's own background work (a post in one of its chats,
+     * the line coming back, the posters looked up ahead) waits until it is shown again.
+     */
+    @Volatile var shown: Boolean = true
+
+    /** Home's chats in their order on Home, as last handed to [fill]: the budgets go down it from the top. */
+    private var order: List<Long> = emptyList()
+
+    /**
+     * Whether [fill] has been told Home's chats since the last [refresh]: from then on [order] is
+     * the whole of what Home reads, even empty (every row off in Settings), and a refresh never
+     * falls back to the rows the cache held.
+     */
+    @Volatile private var filled = false
+
+    /**
+     * False while Settings has Recently added and the carousel both off ([com.lumiere.app.data.HomeLayout.needsRecent]):
+     * the search across chats they are drawn from is not made, by a refresh or a post either.
+     */
+    @Volatile var recentWanted: Boolean = true
+
+    /** Rows a refresh did not reach within its budget: asked again when they next come on screen. */
+    private val stale = HashSet<Long>()
+
+    private val _own = MutableStateFlow<List<ChatSummary>>(emptyList())
+
+    /**
+     * Home's own idea of its chats, for while the chat list is not there yet: the chats Home had
+     * last time ([HomeCache]) and the starred and found ones read one by one ([learnChats]). Home
+     * no longer waits for an account's whole chat list (HX8).
+     */
+    val ownChats: StateFlow<List<ChatSummary>> = _own.asStateFlow()
+
+    private val chatsAsked = HashSet<Long>()
+
+    /** The rows [rememberHomeRows] built last, drawn again at once when Home comes back. */
+    var lastRows: List<HomeRow> = emptyList()
+        internal set
+
+    /**
+     * True once the rows have been built from an answer about the chats' videos: until then an
+     * empty Home means "not built yet", not "nothing to show". Since the rows are built off the
+     * main thread, Home opened empty for a moment on every cold start and showed the first run's
+     * "Open Saved Messages" card to accounts full of videos.
+     */
+    var rowsSettled: Boolean by androidx.compose.runtime.mutableStateOf(false)
+        internal set
+
+    private val _loaded = MutableStateFlow<Map<Long, List<MediaItem>>>(emptyMap())
+
+    /** Each starred chat's videos, once fetched. A chat missing here has not answered yet. */
+    val loaded: StateFlow<Map<Long, List<MediaItem>>> = _loaded.asStateFlow()
+
+    private val _partial = MutableStateFlow<Set<Long>>(emptySet())
+
+    /** The starred chats whose fetch stopped short of their oldest video: they have more than Home holds. */
+    val partial: StateFlow<Set<Long>> = _partial.asStateFlow()
+
+    private val _recent = MutableStateFlow<List<MediaItem>?>(null)
+
+    /** The newest videos across every chat, or null until they arrive. */
+    val recent: StateFlow<List<MediaItem>?> = _recent.asStateFlow()
+
+    private val _art = MutableStateFlow<Map<String, MediaItem>>(emptyMap())
+
+    /** Continue watching and Watch later videos as Telegram describes them, by progress key, for their pictures. */
+    val art: StateFlow<Map<String, MediaItem>> = _art.asStateFlow()
+
+    /**
+     * The See all pages opened, by row key, kept while Home lives so going back and in again keeps
+     * their pages. One pushed out stops reading: left mid read, it kept asking Telegram for pages
+     * no page shows.
+     */
+    private val feeds = com.lumiere.app.platform.LruMap<String, RowFeed>(FEEDS_KEPT) { it.close() }
+
+    /** The starred chats held open in TDLib for their new posts, as their rows were fetched. */
+    private val following = LinkedHashMap<Long, AutoCloseable>()
+
+    /** The shows in progress, and every video the viewer has watched or started, by progress key. */
+    private class Tracked(val shows: List<ShowReached>, val touched: Set<String>)
+
+    /** Everything the New episodes row is drawn from, gathered for one pass of [NewEpisodes.collect]. */
+    private class NewInputs(
+        val tracked: Tracked,
+        val found: Map<String, List<MediaItem>>,
+        val loaded: Map<Long, List<MediaItem>>,
+        val recent: List<MediaItem>?,
+    ) {
+        fun newEpisodes(): List<NewEpisode> {
+            val pools = tracked.shows.associate { show ->
+                val searched = found[show.key].orEmpty()
+                // A search kept to a forum topic says which topic the show is in; the rows' videos
+                // join only from that topic, or from a chat without topics when nothing says.
+                val topic = searched.firstOrNull { it.topicId != 0 }?.topicId ?: 0
+                val alongside = (loaded[show.chatId].orEmpty() + recent.orEmpty().filter { it.chatId == show.chatId })
+                    .filter { it.topicId == topic }
+                show.key to searched + alongside
+            }
+            return NewEpisodes.collect(tracked.shows, pools) { SettingsStore.progressKey(it.chatId, it.messageId) in tracked.touched }
+        }
+    }
+
+    private val tracked = MutableStateFlow(Tracked(emptyList(), emptySet()))
+
+    /** What each show's search found, by [ShowReached.key], within the size limits. */
+    private val found = MutableStateFlow<Map<String, List<MediaItem>>>(emptyMap())
+
+    private val _newEpisodes = MutableStateFlow<List<NewEpisode>>(emptyList())
+
+    /** The New episodes row's tiles, empty until a show in progress turns one up. */
+    val newEpisodes: StateFlow<List<NewEpisode>> = _newEpisodes.asStateFlow()
+
+    private var showsJob: Job? = null
+
+    /** The chats whose grid Home has prefetched this run, at most [PREFETCH_CHATS] of them. */
+    private val prefetched = java.util.Collections.synchronizedSet(mutableSetOf<Long>())
+    @Volatile private var recentFailed = false
+
+    private val _refreshing = MutableStateFlow(false)
+
+    /** True while a refresh in place is fetching: the refresh control turns, the tiles stay up. */
+    val refreshing: StateFlow<Boolean> = _refreshing.asStateFlow()
+
+    private val _status = MutableStateFlow<WorkStatus>(WorkStatus.Idle)
+
+    /**
+     * What Home's rows are doing, for the status line (WP-93): Syncing while a refresh fetches
+     * (for [SYNC_BOX_MS] at most: a row still retrying after that is no longer called updating),
+     * Partial when some rows could not be read after their retries ("2 chats could not be read for
+     * now", Try again with [retryFailedRows]), Failed when every row Home asked for failed, with the
+     * time the tiles on screen are from. Idle otherwise. "Up to date" is the asked refresh's to say.
+     */
+    val status: StateFlow<WorkStatus> = _status.asStateFlow()
+
+    /** True once a refresh has said Syncing for [SYNC_BOX_MS]: it goes on quietly. */
+    private val syncBoxed = MutableStateFlow(false)
+    private var syncBox: Job? = null
+
+    /** When the rows on screen were last fresh from Telegram, on the wall clock (or the cache's own time); 0 for never. */
+    @Volatile private var freshWallAt = 0L
+
+    /** When the rows were last brought up to date from Telegram, in elapsed real time; 0 for never. */
+    @Volatile private var refreshedAt = 0L
+
+    /**
+     * Chats with new or changed videos not yet acted on; touched on the main thread only.
+     * Declared ahead of `init`, whose collector fills it.
+     */
+    private val changedWhileBusy = HashSet<Long>()
+    private var changedFlush: Job? = null
+
+    @Volatile private var firstFresh = false
+
+    init {
+        // Home as it was last time, drawn on the first frame (no placeholder strips), then
+        // brought up to date in place once Telegram answers: see [restore].
+        if (cached) restore()
+        // A show's new episodes are worked out again whenever anything they are drawn from moves:
+        // a search landing, a starred chat's row or the recent row arriving or refreshing (which
+        // is how a post in a starred chat shows up here without a search of its own), or the
+        // viewer watching something. Off the main thread, and only the latest answer counts.
+        viewModelScope.launch {
+            combine(tracked, found, _loaded, _recent) { tracked, found, loaded, recent ->
+                NewInputs(tracked, found, loaded, recent)
+            }.collectLatest { inputs ->
+                if (inputs.tracked.shows.isEmpty()) {
+                    _newEpisodes.value = emptyList()
+                    return@collectLatest
+                }
+                _newEpisodes.value = withContext(work) { inputs.newEpisodes() }
+            }
+        }
+        // The line to Telegram back: the rows it cost are fetched again.
+        viewModelScope.launch {
+            connected.collect { connected ->
+                if (!connected) return@collect
+                // A conflated state: waiting here drops nothing that matters.
+                untilIdle()
+                retryFailed()
+            }
+        }
+        // A post in a starred chat refreshes its row, and the recent row that draws from those
+        // chats, in place: the old tiles stay up until the new ones arrive.
+        viewModelScope.launch {
+            source.changedChats().collect { chats ->
+                // Gathered while a video plays and acted on once it stops, never suspending the
+                // flow of Telegram's updates here (see [busy]).
+                changedWhileBusy += chats
+                if (changedFlush?.isActive == true) return@collect
+                changedFlush = viewModelScope.launch {
+                    untilIdle()
+                    val batch = changedWhileBusy.toSet()
+                    changedWhileBusy.clear()
+                    chatsChanged(batch)
+                }
+            }
+        }
+        // The refresh control turns until every fetch a refresh asked for is back.
+        viewModelScope.launch {
+            fetches.busy.collect { busy -> if (!busy) _refreshing.value = false }
+        }
+        // The status line's state, from the flows above; nothing runs while they stand still.
+        viewModelScope.launch {
+            combine(_refreshing, fetches.failed, syncBoxed) { refreshing, failed, boxed ->
+                if (!refreshing) {
+                    syncBox?.cancel()
+                    syncBox = null
+                }
+                statusOf(
+                    syncing = refreshing && !boxed,
+                    failed = failed,
+                    asked = fetches.count(CHAT_KEY) + fetches.count(RECENT_KEY),
+                    keptAt = freshWallAt,
+                )
+            }.collect { _status.value = it }
+        }
+    }
+
+    /** Returns once no video is playing ([busy]) and Home is on screen ([shown]), checking every [BUSY_RECHECK_MS]. */
+    internal suspend fun untilIdle() {
+        while (busy() || !shown) kotlinx.coroutines.delay(BUSY_RECHECK_MS)
+    }
+
+    /**
+     * Asks again for the rows of [chats], which had new or changed videos, and the shows in them:
+     * each row at most once a [LIVE_GAP_MS], however busy the chat, and Recently added with them.
+     * A channel posting every minute used to search itself and the whole account every few
+     * seconds for as long as Home was open, which kept Telegram's flood waits going.
+     */
+    private fun chatsChanged(chats: Set<Long>) {
+        // A post in the chat of a show in progress asks for that show again, past its cache.
+        tracked.value.shows.filter { it.chatId in chats }.forEach { show ->
+            showCache.remove(show.key)
+            requestShow(show, fresh = true)
+        }
+        val rows = chats.filter { it in _loaded.value && (!filled || it in order) }
+        if (rows.isEmpty()) return
+        rows.forEach { chatId -> fetchRow(chatId, fresh = true, minGapMs = LIVE_GAP_MS) }
+        if (_recent.value != null) fetchRecent(fresh = true, minGapMs = LIVE_GAP_MS)
+    }
+
+    /**
+     * Fills the rows from [HomeCache], and asks Telegram for each of them again, in place: what
+     * was drawn stays up until its fresh copy lands, so nothing blinks, moves or loses focus.
+     * The cache is written back a moment after the rows settle ([persist]).
+     */
+    private fun restore() {
+        // The profile this Home is built for (HX88): rows gathered after a switch are not written as its.
+        val owner = com.lumiere.app.data.Accounts.stamp
+        val snapshot = HomeCache.load()
+        if (snapshot != null && !snapshot.isEmpty) {
+            _loaded.value = snapshot.loaded
+            _recent.value = snapshot.recent
+            _partial.value = snapshot.partial
+            _art.value = snapshot.art
+            _own.value = snapshot.chats
+            freshWallAt = snapshot.savedAt
+            snapshot.art.values.forEach(RecordItems::keep)
+            com.lumiere.app.data.PerfLog.mark("home rows from cache (${snapshot.loaded.size} chats)", com.lumiere.app.data.PerfLog.processStart)
+            // Written moments ago (the desktop builds Home again on every visit): good as it is.
+            // Otherwise each row is asked again as Home asks for it ([fill]), within its budget.
+            val age = System.currentTimeMillis() - snapshot.savedAt
+            if (age in 0 until STALE_MS) {
+                refreshedAt = clock() - age
+                snapshot.loaded.keys.forEach { fetches.answered("chat:$it") }
+                if (snapshot.recent != null) fetches.answered("recent")
+            }
+        }
+        viewModelScope.launch {
+            combine(_loaded, _recent, _partial, _art, _own) { loaded, recent, partial, art, own ->
+                HomeCache.Snapshot(loaded, recent, partial, art, System.currentTimeMillis(), own, stamp = owner)
+            }.collectLatest { snapshot ->
+                // Settled, not mid-refresh: a row at a time arriving should not write ten times.
+                kotlinx.coroutines.delay(if (com.lumiere.app.ui.theme.Motion.television) PERSIST_AFTER_TV_MS else PERSIST_AFTER_MS)
+                if (snapshot.isEmpty) return@collectLatest
+                withContext(disk) { HomeCache.save(snapshot) }
+            }
+        }
+    }
+
+    /**
+     * Home's chats as picked, in their order ([HomeRows.homeChats]): the first [EAGER_CHATS] are
+     * asked for now, the rest when their rows come on screen ([request]). Rows of chats no longer
+     * on Home are dropped, so what Home holds, and writes to the disk, stays within its chats.
+     */
+    fun fill(chats: List<ChatSummary>, whole: Boolean = true) {
+        val ids = chats.map { it.id }
+        filled = true
+        if (ids != order) {
+            order = ids
+            val keep = ids.toHashSet()
+            val gone = if (whole) _loaded.value.keys.filterNot { it in keep } else emptyList()
+            if (gone.isNotEmpty()) {
+                gone.forEach { fetches.forget("chat:$it"); reads.remove(it); stale -= it }
+                _loaded.update { it - gone.toSet() }
+                _partial.update { it - gone.toSet() }
+            }
+            // Kept for while the chat list is not there: the next start draws these rows at once.
+            if (whole && chats.isNotEmpty() && chats != _own.value) _own.value = chats
+        }
+        ids.take(EAGER_CHATS).forEach(::request)
+    }
+
+    /**
+     * Reads [ids] one by one from what TDLib already knows, for Home's rows while the chat list is
+     * still on its way ([ownChats]): at most [OWN_CHATS] chats a run, each asked once.
+     */
+    fun learnChats(ids: Collection<Long>) {
+        val known = _own.value.mapTo(HashSet()) { it.id }
+        val room = OWN_CHATS - chatsAsked.size
+        if (room <= 0) return
+        val wanted = ids.filter { it !in known && it !in chatsAsked }.distinct().take(room)
+        if (wanted.isEmpty()) return
+        chatsAsked += wanted
+        viewModelScope.launch {
+            val found = runCatching { source.chatSummaries(wanted) }.getOrElse { failure ->
+                if (failure is CancellationException) throw failure
+                wanted.forEach { chatsAsked -= it }
+                emptyList()
+            }
+            if (found.isEmpty()) return@launch
+            _own.update { now -> (now + found.filter { f -> now.none { it.id == f.id } }) }
+        }
+    }
+
+    /**
+     * Asks Telegram for Home's rows again, keeping the tiles up meanwhile: the pull to refresh,
+     * the television's Refresh, coming back to the app, and [AUTO_REFRESH_MS] while Home is open.
+     * The first [REFRESH_CHATS] rows are asked now; the rest are marked and asked when they next
+     * come on screen ([request]), so a Home of two hundred starred chats does not search two
+     * hundred chats every few minutes. Rows answer one by one and replace their own tiles only,
+     * keyed as before, so the list does not jump and the remote stays on its tile.
+     */
+    fun refreshInPlace(background: Boolean = false) {
+        refreshedAt = clock()
+        // Before Home's chats are known, the rows drawn from the cache; after, only Home's chats.
+        val chats = if (filled) order else _loaded.value.keys.toList()
+        stale += chats
+        startSyncing()
+        chats.take(REFRESH_CHATS).forEach { chatId ->
+            stale -= chatId
+            // The timed refresh leaves the chats Home follows: their posts ask for their rows
+            // as they come ([chatsChanged]), so searching them on a timer as well is double work.
+            if (background && chatId in following) return@forEach
+            fetchRow(chatId, fresh = true)
+        }
+        fetchRecent(fresh = true)
+        fetches.retryFailed()
+        if (!fetches.busy.value) _refreshing.value = false
+    }
+
+    /**
+     * [refreshInPlace] for a press of F5 or Refresh, unless Telegram has told us to wait: asking again
+     * during a flood wait extends it, so nothing is asked and the seconds left are returned, for the
+     * screen to say so (the chat list's [BrowseViewModel.refreshUnlessRateLimited], LS-19). The status
+     * line says it too, with its countdown. 0 when the refresh started.
+     */
+    fun refreshInPlaceUnlessRateLimited(): Int {
+        val waiting = Td.floodWaitRemainingSeconds()
+        if (waiting > 0) {
+            WorkStatus.rateLimited(waiting, System.currentTimeMillis())?.let { _status.value = it }
+            return waiting
+        }
+        refreshInPlace()
+        return 0
+    }
+
+    /** [refreshInPlace] when the rows are older than [STALE_MS]: for the app coming back to the front. */
+    fun refreshIfStale() {
+        val at = refreshedAt
+        if (at == 0L || clock() - at > STALE_MS) refreshInPlace()
+    }
+
+    /** Asks again for every row whose fetches failed, past their retries. */
+    fun retryFailed() {
+        fetches.retryFailed()
+    }
+
+    /**
+     * Try again on the status line's "2 chats could not be read for now" (WP-93): the rows that
+     * failed are asked again, and the line says Updating meanwhile rather than going blank.
+     */
+    fun retryFailedRows() {
+        if (fetches.retryFailed().isEmpty()) return
+        startSyncing()
+        if (!fetches.busy.value) _refreshing.value = false
+    }
+
+    /** [refreshing] on, and the time box that ends its Syncing started afresh. */
+    private fun startSyncing() {
+        syncBox?.cancel()
+        syncBoxed.value = false
+        _refreshing.value = true
+        syncBox = viewModelScope.launch {
+            delay(SYNC_BOX_MS)
+            syncBoxed.value = true
+        }
+    }
+
+    override fun onCleared() {
+        following.values.forEach { runCatching { it.close() } }
+        following.clear()
+    }
+
+    /** Follows [chatId]'s new posts while Home is open, for as many rows as [FOLLOW_MAX] allows. */
+    private fun follow(chatId: Long) {
+        // Fewer on a television, whose weak cores read every post of every open chat as it comes.
+        val most = if (com.lumiere.app.ui.theme.Motion.television) FOLLOW_MAX_TV else FOLLOW_MAX
+        if (chatId in following || following.size >= most) return
+        viewModelScope.launch {
+            val handle = runCatching { source.follow(chatId) }.getOrNull() ?: return@launch
+            if (chatId in following || following.size >= most) handle.close() else following[chatId] = handle
+        }
+    }
+
+    /**
+     * A starred chat's row came on screen, or Home asked for it ([fill]): fetched once, and again
+     * when a refresh passed it by ([stale]).
+     */
+    fun request(chatId: Long) {
+        val fresh = stale.remove(chatId)
+        fetchRow(chatId, fresh)
+    }
+
+    /** Rows that came on screen and are waiting out [ROW_DWELL_MS] before they are asked for. */
+    private val dwelling = HashMap<Long, Job>()
+
+    /**
+     * A starred chat's row came on screen while scrolling (HX54). It is asked for once it has stayed
+     * [ROW_DWELL_MS], not at once: a hard scroll flies past dozens of rows, and each asked at the
+     * moment it appeared was three searches on Telegram's flood bucket, so a screenful of
+     * unanswered rows queued behind chats nobody was looking at and "Telegram is slow to answer"
+     * came up below the carousel. A row that leaves first is never asked ([rowGone]).
+     */
+    fun rowShown(chatId: Long) {
+        if (dwelling[chatId]?.isActive == true) return
+        dwelling[chatId] = viewModelScope.launch {
+            delay(ROW_DWELL_MS)
+            dwelling.remove(chatId)
+            request(chatId)
+        }
+    }
+
+    /**
+     * The row left the screen: its wait is dropped, and a fetch still queued (not running, not
+     * answered) is taken back, so the budget goes to the rows in view. Chats Home asks for up front
+     * ([EAGER_CHATS], which feed the carousel) are kept.
+     */
+    fun rowGone(chatId: Long) {
+        dwelling.remove(chatId)?.cancel()
+        if (order.take(EAGER_CHATS).contains(chatId)) return
+        fetches.withdraw("chat:$chatId")
+    }
+
+    private fun fetchRow(chatId: Long, fresh: Boolean, minGapMs: Long = 0) {
+        fetches.ask("chat:$chatId", fresh = fresh, minGapMs = minGapMs, before = if (fresh) ::untilIdle else null) {
+            fetchChat(chatId)
+        }
+    }
+
+    private suspend fun fetchChat(chatId: Long): HomeFetches.Outcome {
+        follow(chatId)
+        val (items, lane) = try {
+            kotlinx.coroutines.withTimeoutOrNull(ROW_TIMEOUT_MS) { source.chatMediaRead(chatId) }
+                ?: throw java.io.IOException("Home row timed out")
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Throwable) {
+            Td.noteFailure(failure.message)
+            // A failed refresh keeps the tiles it had; a row never answered shows as empty, and
+            // is asked again after a pause (HomeFetches), or with the line, or on a refresh.
+            if (_loaded.value[chatId] == null) _loaded.update { it + (chatId to emptyList()) }
+            return HomeFetches.Outcome.of(failure)
+        }
+        val ended = lane?.done == true
+        // Where the read stopped, for a See all page to read on from.
+        if (lane == null) reads.remove(chatId) else reads[chatId] = lane
+        val kept = carryReads(withinLimits(items).take(ROW_KEEP).let { it + piecesBeyond(it) }, _loaded.value[chatId].orEmpty() + _recent.value.orEmpty())
+        _partial.update { if (ended && kept.size == items.size) it - chatId else it + chatId }
+        // Unchanged rows are not written again, so nothing recomposes for an answer that is the same.
+        _loaded.update { if (it[chatId] == kept) it else it + (chatId to kept) }
+        // Adverts on the covers of this chat's row, found off the main thread for the tiles to read.
+        kotlinx.coroutines.withContext(work) { runCatching { com.lumiere.app.ui.components.PromoCoverBook.observe(kept) } }
+        noteFresh()
+        // A chat shown on Home is one likely opened next: the first few have their grid's first
+        // page fetched behind, at low priority, so opening one draws it at once. Not while Home
+        // is stalled, when Telegram is slow enough already.
+        if (source === TdHomeSource && items.isNotEmpty() && !stalled.value && prefetched.size < (if (com.lumiere.app.ui.theme.Motion.television) PREFETCH_CHATS_TV else PREFETCH_CHATS) && prefetched.add(chatId)) {
+            com.lumiere.app.data.PageQueries.prefetchChat(chatId)
+        }
+        return HomeFetches.Outcome.Done
+    }
+
+    /**
+     * [fresh] keeping what was read off the names of the videos Home already [held] (see
+     * [MediaItem.carryReads]): a refreshed row, or Recently added, is not parsed again for one new post.
+     */
+    private fun carryReads(fresh: List<MediaItem>, held: List<MediaItem>): List<MediaItem> {
+        if (held.isEmpty()) return fresh
+        val byId = HashMap<String, MediaItem>(held.size * 2)
+        held.forEach { byId.putIfAbsent(it.id, it) }
+        return MediaItem.carryReads(fresh, byId::get)
+    }
+
+    private fun noteFresh() {
+        freshWallAt = System.currentTimeMillis()
+        if (firstFresh) return
+        firstFresh = true
+        com.lumiere.app.data.PerfLog.mark("home first fresh row", com.lumiere.app.data.PerfLog.processStart)
+    }
+
+    /** Fetches the newest videos across every chat, once, for "Recently added in starred chats" (see [HomeRows]). */
+    fun requestRecent() = fetchRecent(fresh = false)
+
+    private fun fetchRecent(fresh: Boolean, minGapMs: Long = 0) {
+        if (!recentWanted) return
+        fetches.ask("recent", fresh = fresh, minGapMs = minGapMs, before = if (fresh) ::untilIdle else null) {
+            recentFailed = false
+            val items = try {
+                kotlinx.coroutines.withTimeoutOrNull(ROW_TIMEOUT_MS) { source.recentMedia() }
+                    ?: throw java.io.IOException("Recent row timed out")
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Throwable) {
+                Td.noteFailure(failure.message)
+                recentFailed = true
+                // Never answered: an empty answer, so Home stops waiting for it.
+                if (_recent.value == null) _recent.value = emptyList()
+                return@ask HomeFetches.Outcome.of(failure)
+            }
+            val kept = carryReads(withinLimits(items).let { it + piecesBeyond(it) }, _recent.value.orEmpty() + _loaded.value.values.flatten())
+            if (_recent.value != kept) _recent.value = kept
+            noteFresh()
+            HomeFetches.Outcome.Done
+        }
+    }
+
+    /** Looks up a Continue watching tile's picture, once. A miss leaves the tile its neutral art. */
+    fun requestArt(record: ResumeRecord) = requestArt(record.chatId, record.messageId)
+
+    /** The same for a Watch later tile, whose record keeps no picture either. */
+    fun requestArt(record: WatchLaterRecord) = requestArt(record.chatId, record.messageId)
+
+    private fun requestArt(chatId: Long, messageId: Long) {
+        val key = SettingsStore.progressKey(chatId, messageId)
+        fetches.ask("art:$key") {
+            val item = try {
+                source.mediaItem(chatId, messageId)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Throwable) {
+                null
+            } ?: return@ask HomeFetches.Outcome.Done
+            RecordItems.keep(item)
+            // The newest [ART_KEEP] pictures: Continue watching and Watch later show ten each.
+            _art.update { now ->
+                val next = now - key + (key to item)
+                if (next.size <= ART_KEEP) next else next.entries.drop(next.size - ART_KEEP).associate { it.key to it.value }
+            }
+            HomeFetches.Outcome.Done
+        }
+    }
+
+    /**
+     * Works out which shows the viewer is part way through from [resume] and [watched], and asks
+     * each one's chat what has arrived since (see [NewEpisodes]): at most [NewEpisodes.SHOW_LIMIT]
+     * shows, one small search apiece, each answer kept for [SHOW_TTL_MS] across visits to Home.
+     * Called again whenever the records change; a show already asked is not asked again.
+     */
+    fun followShows(resume: List<ResumeRecord>, watched: Collection<WatchedRecord>) {
+        showsJob?.cancel()
+        showsJob = viewModelScope.launch {
+            val next = withContext(work) {
+                Tracked(NewEpisodes.inProgress(resume, watched), NewEpisodes.touchTimes(resume, watched).keys)
+            }
+            tracked.value = next
+            next.shows.forEach { requestShow(it) }
+        }
+    }
+
+    private fun requestShow(show: ShowReached, fresh: Boolean = false) = fetches.ask("show:${show.key}", fresh = fresh, minGapMs = if (fresh) LIVE_GAP_MS else 0) {
+        val now = System.currentTimeMillis()
+        val items = showCache[show.key]?.takeIf { now - it.first < SHOW_TTL_MS }?.second
+            ?: try {
+                source.showMedia(show.chatId, show.item.messageId, show.searchFor)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Throwable) {
+                // Not cached: a show whose search failed is asked again after a pause, or on the next visit.
+                return@ask HomeFetches.Outcome.of(failure)
+            }.also {
+                // Answers past their time are dropped as new ones come in: the map is for the
+                // process, and the shows in progress change over a long session.
+                showCache.entries.removeAll { (_, entry) -> now - entry.first >= SHOW_TTL_MS }
+                showCache[show.key] = now to it
+            }
+        val kept = withinLimits(items)
+        found.update { it + (show.key to kept) }
+        HomeFetches.Outcome.Done
+    }
+
+    /**
+     * Forgets everything fetched, the cached copy too, so every row on screen asks again: for a
+     * sign out, when what Home held was another account's. A refresh the viewer asks for keeps
+     * the tiles up: [refreshInPlace].
+     */
+    fun refresh() {
+        fetches.clear()
+        _loaded.value = emptyMap()
+        _partial.value = emptySet()
+        _recent.value = null
+        _art.value = emptyMap()
+        _own.value = emptyList()
+        chatsAsked.clear()
+        order = emptyList()
+        filled = false
+        stale.clear()
+        reads.clear()
+        feeds.values.forEach { it.close() }
+        feeds.clear()
+        _refreshing.value = false
+        refreshedAt = 0L
+        freshWallAt = 0L
+        if (cached) HomeCache.clear()
+        // The shows are asked again past their cache. What they found stays up meanwhile, so the
+        // New episodes row does not blink out and back.
+        tracked.value.shows.forEach { show ->
+            showCache.remove(show.key)
+            requestShow(show)
+        }
+    }
+
+    /**
+     * Reads every tile's Cached badge off the disk again, without fetching anything.
+     *
+     * What arrives is kept for the life of the screen, badges included, and the watch cache holds
+     * one video: playing another took the last one's copy away while its tile went on saying
+     * Cached. Called when the screen comes back from the player and when the cache record changes.
+     */
+    fun refreshLocalAvailability() {
+        availabilityJob?.cancel()
+        availabilityJob = viewModelScope.launch {
+            val answers = HashMap<Int, Boolean>()
+            suspend fun recheckOne(item: MediaItem): MediaItem {
+                val whole = answers.getOrPut(item.fileId) {
+                    runCatching { source.wholeOnDevice(item) }.getOrElse { failure ->
+                        if (failure is CancellationException) throw failure
+                        item.onDevice
+                    }
+                }
+                return item.recheckedCache(whole)
+            }
+            suspend fun recheckAll(items: List<MediaItem>): List<MediaItem> {
+                val updated = items.map { recheckOne(it) }
+                return if (updated.indices.all { updated[it] === items[it] }) items else updated
+            }
+
+            val loadedBefore = _loaded.value
+            val recentBefore = _recent.value
+            val artBefore = _art.value
+            // Off the main thread: every tile is a lookup of its file and a look at the disk, and
+            // on a TV stick coming back from the player that burst held the remote up. The answers
+            // are written back below, on the main thread, as before.
+            val (loaded, recent, art) = withContext(disk) {
+                Triple(
+                    loadedBefore.mapValues { (_, items) -> recheckAll(items) },
+                    recentBefore?.let { recheckAll(it) },
+                    artBefore.mapValues { (_, item) -> recheckOne(item) },
+                )
+            }
+            // Written only over what is still the list that was checked: a row fetched meanwhile
+            // came after the change and is right as it stands.
+            _loaded.update { now ->
+                now.mapValues { (chatId, items) ->
+                    if (items === loadedBefore[chatId]) loaded.getValue(chatId) else items
+                }
+            }
+            _recent.update { now -> if (now != null && now === recentBefore) recent else now }
+            _art.update { now ->
+                now.mapValues { (key, item) -> if (item === artBefore[key]) art.getValue(key) else item }
+            }
+        }
+    }
+
+    private var availabilityJob: Job? = null
+
+    /**
+     * The videos behind [row]'s "See all" page, read on through its chats a page at a time past
+     * what Home holds (see [RowFeed] and [FeedMerge]); null for a row that reads no chats. Kept
+     * per row while Home lives, so leaving the page and opening it again finds it as it was.
+     * Starts from what Home has: the page draws at once, with the row's own tiles first.
+     */
+    fun seeAll(row: HomeRow): RowFeed? {
+        val chats = when (row) {
+            is HomeRow.Recent -> row.chatIds
+            is HomeRow.Chat -> listOf(row.chatId)
+            else -> return null
+        }
+        HomeRows.seeAll(row, emptyList()) ?: return null
+        val key = row.key
+        feeds[key]?.let { return it.also { feed -> feed.reshape(row) } }
+        val held = _loaded.value.filterKeys { it in chats }
+        val ids = chats.toHashSet()
+        val seed = held.values.flatten() + _recent.value.orEmpty().filter { it.chatId in ids }
+        val feed = RowFeed(
+            scope = viewModelScope,
+            lanes = FeedMerge.lanes(chats, reads, held),
+            seed = seed,
+            row = row,
+            read = { chatId, cursors -> source.chatMediaFrom(chatId, cursors) },
+            keep = { withinLimits(it) },
+            work = work,
+        )
+        feeds[key] = feed
+        return feed
+    }
+
+    /**
+     * The pieces of a video cut into pieces that [items], a window of a chat's newest messages,
+     * ends before reaching (a set of 18 whose first piece is older than the window): Home joins
+     * pieces into one video ([SplitPieces.join]), and a set short of its first piece would play
+     * as "Part 1 of 18 is not in this chat". Found by the video's title, at most
+     * [PIECE_SETS] sets a read, and each set only once in [PIECES_TTL_MS] (a set really missing a
+     * piece is not searched for on every refresh). Nothing found, or Telegram not answering,
+     * leaves the window as it was.
+     */
+    private suspend fun piecesBeyond(items: List<MediaItem>): List<MediaItem> {
+        val extra = try {
+            SplitPieces.missingFrom(items, PIECE_SETS) { lead, known ->
+                val key = "${lead.chatId}:${lead.splitPiece?.key}"
+                val now = System.currentTimeMillis()
+                val earlier = pieceSearches[key]
+                if (earlier != null && now - earlier.first < PIECES_TTL_MS) {
+                    earlier.second
+                } else {
+                    var answered = false
+                    SplitPieces.lookUp(lead, known = known, deep = false) { query, cursors ->
+                        runCatching { source.searchPage(lead.chatId, lead.topicId, query, cursors) }.getOrNull()?.also { answered = true }
+                    }.orEmpty().also { found ->
+                        // Only an answer from Telegram is remembered, never a missing connection.
+                        if (answered) pieceSearches[key] = now to found
+                    }
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Throwable) {
+            emptyList()
+        }
+        return if (extra.isEmpty()) extra else withinLimits(extra)
+    }
+
+    private suspend fun withinLimits(items: List<MediaItem>): List<MediaItem> {
+        val (min, max) = runCatching { sizeLimits() }.getOrDefault(SizeFilter.DEFAULT_MIN to SizeFilter.DEFAULT_MAX)
+        // Home keeps a floor of its own so trailers and samples do not fill Recently added; a
+        // chat's grid lists everything by default.
+        val floor = SizeFilter.homeMin(min)
+        return items.filter { SizeFilter.matches(it.sizeBytes, floor, max) }
+    }
+
+    companion object {
+        /** Rows fetched at once: enough to fill a screen quickly, few enough to stay polite to Telegram. */
+        const val PARALLEL = 3
+
+        /** The longest a refresh says Syncing (the 3.10 spec's time box); what still runs after it goes on quietly. */
+        const val SYNC_BOX_MS = 60_000L
+
+        private const val CHAT_KEY = "chat:"
+        private const val RECENT_KEY = "recent"
+
+        /**
+         * Home's status from its parts, pure for the tests (WP-93). [failed] are the fetch keys
+         * that failed for good, [asked] how many row keys (chats and Recently added) Home holds,
+         * [keptAt] when the rows on screen were fresh (0 for never). Every row failing is Failed,
+         * with the tiles kept from [keptAt]; some chats failing is Partial with their count; a
+         * refresh running is Syncing.
+         */
+        fun statusOf(syncing: Boolean, failed: Set<String>, asked: Int, keptAt: Long): WorkStatus {
+            val rows = failed.count { it.startsWith(CHAT_KEY) || it == RECENT_KEY }
+            val chats = failed.count { it.startsWith(CHAT_KEY) }
+            return when {
+                rows > 0 && rows >= asked -> WorkStatus.Failed(Failures.DEFAULT, keptAt = keptAt.takeIf { it > 0 })
+                chats > 0 -> WorkStatus.Partial(
+                    okCount = (asked - rows).coerceAtLeast(0),
+                    failedCount = chats,
+                    what = com.lumiere.app.i18n.L.homeRowsFailed(count = chats),
+                )
+                syncing -> WorkStatus.Syncing()
+                else -> WorkStatus.Idle
+            }
+        }
+
+        /**
+         * Home's chats asked for as soon as they are picked ([fill]): a screen and a half of rows.
+         * The rest wait until their rows come on screen, however many chats are starred (HX8).
+         */
+        const val EAGER_CHATS = 8
+
+        /** How long a row stays on screen before it is asked for: a row scrolled past in a flick is not (HX54). */
+        const val ROW_DWELL_MS = 250L
+
+        /** Rows a refresh asks again at once, from the top; the others when they next come on screen. */
+        const val REFRESH_CHATS = 8
+
+        /** The least time between two fetches of one row set off by posts in its chat. */
+        const val LIVE_GAP_MS = 120_000L
+
+        /** Sets of pieces looked for per read of a chat or of Recently added ([piecesBeyond]). */
+        const val PIECE_SETS = 3
+
+        /** How long a search for the rest of a set of pieces is remembered. */
+        const val PIECES_TTL_MS = 10 * 60 * 1000L
+
+        /** Videos kept per row: a row shows ten, and See all reads on from Telegram. */
+        const val ROW_KEEP = 60
+
+        /** Continue watching and Watch later pictures kept. */
+        const val ART_KEEP = 64
+
+        /** Chats Home reads by itself while the chat list is not there ([learnChats]). */
+        const val OWN_CHATS = 64
+
+        /** See all pages whose read is kept at once: going back and in again finds the same pages. */
+        const val FEEDS_KEPT = 4
+
+        /** How many of Home's chats have their grid prefetched in a run: the first rows, not all of them. */
+        const val PREFETCH_CHATS = 6
+
+        /** The same on a television, where each prefetch competes with the posters on screen. */
+        const val PREFETCH_CHATS_TV = 2
+
+        /** How long the inputs stay still before Home's rows are built again ([rememberHomeRows]). */
+        const val ROWS_SETTLE_MS = 300L
+
+        /** How often work held back by a video playing ([busy]) looks again. */
+        const val BUSY_RECHECK_MS = 5_000L
+
+        /** How often Home brings itself up to date while it is open (user, 2026-10-21: "short auto refresh"). */
+        const val AUTO_REFRESH_MS = 3 * 60 * 1000L
+
+        /** Older than this when the app comes back to the front, and Home refreshes in place. */
+        const val STALE_MS = 60 * 1000L
+
+        /** How long the rows have to stay still before the cache is written. */
+        const val PERSIST_AFTER_MS = 1_500L
+
+        /** The same on a television, where each write is a large encode on a weak core. */
+        const val PERSIST_AFTER_TV_MS = 8_000L
+
+        /**
+         * Past this a row's fetch counts as failed, its place in the budget goes to the next row,
+         * and it is asked for again after a pause or when the line comes back ([retryFailed]).
+         * Longer than TDLib waits out a flood wait by itself (a minute), so a slow answer is not
+         * asked for a second time while the first is still on its way.
+         */
+        const val ROW_TIMEOUT_MS = 75_000L
+
+        /**
+         * Starred chats held open for their posts at once. An open channel is one TDLib keeps in
+         * step with the server, which is not free on a 1 GB stick; the first rows are the ones seen.
+         */
+        const val FOLLOW_MAX = 12
+
+        /** Chats followed at once on a television. */
+        const val FOLLOW_MAX_TV = 4
+
+        /**
+         * How long a show's search answers for. Ten minutes, like the forum topic counts: coming
+         * back to Home from the player is not worth a fresh round of searches, and a post that
+         * arrives while the app is open asks again on its own.
+         */
+        const val SHOW_TTL_MS = 10 * 60 * 1000L
+
+        /**
+         * Where Home's read of each chat stopped, for a See all page to read on from ([seeAll]).
+         * For the process, like [showCache]: the desktop builds Home again on every visit, and a
+         * Home drawn from its cache does not read its chats again within [STALE_MS].
+         */
+        private val reads = java.util.concurrent.ConcurrentHashMap<Long, FeedLane>()
+
+        /**
+         * Each show's search, by [ShowReached.key], with when it was made. For the process, not
+         * the screen: Home is built again on every visit and its searches should not be.
+         */
+        private val pieceSearches = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, List<MediaItem>>>()
+
+        /** Forgets the sets searched for ([piecesBeyond]), for tests that read the same set twice. */
+        internal fun forgetPieceSearches() = pieceSearches.clear()
+
+        private val showCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, List<MediaItem>>>()
+    }
+}
+
+/**
+ * Where Home's rows are built: one thread, below the screen's priority. A build reads hundreds of
+ * names and does not stop part way, so on [Dispatchers.Default] a build the next answer had
+ * cancelled ran on beside the new one; on a 4-core TV a cold start's builds took every core and the
+ * JIT while the main thread drew the top bar, past the ANR limit (Mi TV, 1.28.3, HX73). Here a build
+ * waits for the one before, a cancelled one never starts, and the main thread and the player come
+ * first (Java priority 4 is Android's background priority, nice 10).
+ */
+private val homeBuild = java.util.concurrent.Executors.newSingleThreadExecutor { task ->
+    Thread(task, "home-rows").apply {
+        isDaemon = true
+        priority = Thread.NORM_PRIORITY - 1
+    }
+}.asCoroutineDispatcher()
+
+/**
+ * Home's rows for what is on screen now, rebuilt only when one of the inputs changes.
+ *
+ * @param chats the chat list, which decides the starred rows' order.
+ * @param watched the Watched list, which with [continueWatching] says which shows are in progress
+ *   for New episodes.
+ */
+@Composable
+fun rememberHomeRows(
+    model: HomeViewModel,
+    chats: List<ChatSummary>,
+    favourites: Set<Long>,
+    continueWatching: List<ResumeRecord>,
+    watchLater: List<WatchLaterRecord> = emptyList(),
+    watched: Collection<WatchedRecord> = emptyList(),
+    /** See [HomeRows.build]: one on a phone, whose Recently added is the featured carousel. */
+    recentMinStarred: Int = HomeRows.RECENT_MIN_STARRED,
+    /**
+     * Home fills itself from the chats with videos, favourites first ([HomeRows.homeChats]): they
+     * feed Recently added, and each starred chat has a row of its own under it.
+     * False draws the starred chats alone, as Home did before 2026-10-21.
+     */
+    autoFill: Boolean = true,
+    /**
+     * Which rows Settings has on ([HomeLayout]). Null while the
+     * setting is still being read: nothing is built or asked of Telegram until it is, so a row
+     * that is off is never fetched, not even for the first frame.
+     */
+    layout: HomeLayout? = HomeLayout(),
+    /** The viewer's named lists, as the kids lock lets them be seen ([ListsStore.visible]): a row each on Home. */
+    lists: List<com.lumiere.app.data.VisibleList> = emptyList(),
+): List<HomeRow> {
+    // The chats the viewer added (HX27): with a choice made, Recently added reads them one by one
+    // ([HomeLayout.chosenChats]) rather than Telegram's newest across the whole account, which a
+    // viewer with twelve added chats of three thousand would see filtered down to nothing.
+    val added by com.lumiere.app.data.AddedChats.ids.collectAsState()
+    val loadedAll by model.loaded.collectAsState()
+    val recentAll by model.recent.collectAsState()
+    // A chat removed from its menu ("Remove from TMPlayer") takes what was read from it off Home at
+    // once, without waiting for the next refresh. Continue watching and Watch later keep its
+    // cards: they are the viewer's own record ([com.lumiere.app.data.AddedChats]).
+    // A starred chat keeps its row whether or not it was added (HX86): a star is the viewer's own act.
+    val loaded = remember(loadedAll, added, favourites) { added?.let { ids -> loadedAll.filterKeys { it in ids || it in favourites } } ?: loadedAll }
+    val recent = remember(recentAll, added) { recentAll?.let { all -> com.lumiere.app.data.AddedChats.filter(all, added) { it.chatId } } }
+    val partial by model.partial.collectAsState()
+    val fresh by model.newEpisodes.collectAsState()
+    val stalled by model.stalled.collectAsState()
+    LaunchedEffect(model, continueWatching, watched) { model.followShows(continueWatching, watched) }
+    // Recently added's search across chats only while it or the carousel is on; turned back on,
+    // it is asked for at once, so the row fills without a restart.
+    val needsRecent = layout?.needsRecent
+    LaunchedEffect(model, needsRecent) {
+        if (needsRecent == null) return@LaunchedEffect
+        model.recentWanted = needsRecent
+        if (needsRecent) model.requestRecent()
+    }
+    // Home does not wait for the chat list (HX8): until it is there, Home's chats are its own.
+    val fromList = chats.isNotEmpty()
+    // The added chats are read one by one too while the list is on its way, so Recently added
+    // fills from them within the first seconds rather than after the whole list.
+    val chosenIds = added?.takeIf { layout?.needsRecent == true }.orEmpty()
+    val learn = remember(favourites, chosenIds) { if (chosenIds.isEmpty()) favourites else favourites + chosenIds.take(HomeLayout.CHOSEN_MAX) }
+    val chats = rememberHomeChatList(model, chats, learn, recent)
+    // Home's chats are picked with the rows below, off the main thread: picked here they were
+    // worked out again on every change to the chat list, which a busy account sends often.
+    val homeMemo = remember { HomeChatsMemo() }
+    // "Not the same video" pulls a copy out of its folded card at once, so the rows are built
+    // again when a correction changes.
+    val corrections by com.lumiere.app.data.VideoCorrections.state.collectAsState()
+    // Built off the main thread, and only once the chats' answers stop arriving for a moment: a
+    // filled Home reads a dozen chats, each answer changed the inputs, and every build reads
+    // hundreds of names. Built on the main thread, that held a TV stick past the ANR limit
+    // (1.28.0, Bell Streamer). The last rows stay on screen meanwhile.
+    val rows by produceState(model.lastRows, continueWatching, watchLater, chats, favourites, loaded, recent, partial, fresh, corrections, recentMinStarred, autoFill, stalled, layout, added, lists) {
+        // The setting not read yet: nothing is picked, built or fetched (see [layout]).
+        val layout = layout ?: return@produceState
+        // Home's chats picked for itself only feed Recently added and the carousel.
+        val autoPick = autoFill && layout.needsRecent && added == null
+        val chosen = layout.needsRecent && added != null
+        val addedIds = added.orEmpty()
+        val key = listOf(chats, favourites, recent, autoFill, layout, added)
+        val picking = homeMemo.home.takeIf { homeMemo.same(homeMemo.key, key) }?.let { it to homeMemo.recentFrom } ?: withContext(homeBuild) {
+            val rowChats = if (layout.starredRows || (layout.needsRecent && !chosen)) HomeRows.favouriteChats(chats, favourites) else emptyList()
+            val chosenChats = if (chosen) HomeLayout.chosenChats(chats, addedIds) else emptyList()
+            val picked = when {
+                autoPick -> HomeRows.homeChats(chats, favourites, recent)
+                // The added chats first: they are what Recently added waits on, and the first of
+                // Home's chats are the ones read at once ([HomeViewModel.fill]).
+                chosen -> (chosenChats + rowChats).distinctBy { it.id }
+                else -> rowChats
+            }
+            // The same chats as before keep the list rows were built from, so the check below holds.
+            (homeMemo.home?.takeIf { it == picked } ?: picked) to (if (chosen) chosenChats.map { it.id } else null)
+        }
+        val home = picking.first.also { picked ->
+            homeMemo.key = key
+            if (picked !== homeMemo.home) {
+                homeMemo.home = picked
+                // Filling itself, Home has no row for a chat it picked to ask for its videos when
+                // drawn, so Recently added saw only the newest videos across every chat. The first
+                // of Home's chats are asked for their own now, the rest as their rows come on
+                // screen ([HomeViewModel.fill]).
+                // Rows of chats Home no longer picks are let go only once the picking is whole.
+                model.fill(picked, whole = fromList && (recent != null || !autoPick))
+            }
+            homeMemo.recentFrom = picking.second
+        }
+        val recentFrom = picking.second
+        // Added chats, and none added, or none of them left in a whole chat list (left, deleted
+        // or kept out by the kids lock): a line in the row's place says so.
+        val noneChosen = chosen && (addedIds.isEmpty() || (fromList && recentFrom.isNullOrEmpty()))
+        // A new chat list that leaves Home's chats as they were, with nothing else changed, is
+        // not a new Home: the rows stand, as they did when the chats were picked in composition.
+        // The last run's videos are in but the chat list is not: Home's chats are not known yet.
+        val chatsPending = autoPick && chats.isEmpty() && !recent.isNullOrEmpty() && !stalled
+        // Stalled: what is there is shown, and the rows still out are left out rather than drawn
+        // as placeholders for as long as Telegram takes (user, 2026-10-26).
+        val loaded = if (stalled) loaded + home.filter { it.id !in loaded }.associate { it.id to emptyList() } else loaded
+        // Whether the list of where the videos are has really come back, before a stall stands an
+        // empty one in for it: only an answer settles Home. Settled on the stand-in, a slow account
+        // (All chats on) was told "Get your first video in, open Saved Messages" for a few seconds
+        // until its videos arrived (user, 2026-11-23).
+        val recentAnswered = recent != null
+        val recent = if (stalled) recent ?: emptyList() else recent
+        val inputs = listOf(continueWatching, watchLater, home, favourites, loaded, recent, partial, fresh, corrections, recentMinStarred, autoFill, chatsPending, layout, recentFrom, noneChosen, lists)
+        if (value.isNotEmpty() && homeMemo.same(homeMemo.built, inputs)) return@produceState
+        if (value.isNotEmpty()) delay(HomeViewModel.ROWS_SETTLE_MS)
+        val built = withContext(homeBuild) {
+            HomeRows.build(
+                continueWatching, home, loaded, recent, partial = partial, watchLater = watchLater, fresh = fresh,
+                recentMinStarred = recentMinStarred, starred = favourites, autoFill = autoFill,
+                chatsPending = chatsPending, layout = layout, recentFrom = recentFrom, noneChosen = noneChosen,
+                lists = lists,
+            )
+        }
+        homeMemo.built = inputs
+        model.lastRows = built
+        value = built
+        // Rows that are there, or a list of where the videos are that has come back: either way
+        // what Home shows now is the answer. Starred chats alone need no such list.
+        // Starred chats alone need no such list, nor a Home whose Recently added and carousel are off.
+        if (built.isNotEmpty() || recentAnswered || !autoPick) model.rowsSettled = true
+    }
+    PrefetchHomeArt(rows, model)
+    return rows
+}
+
+/**
+ * [chats], or while the chat list is still on its way Home's own ([HomeViewModel.ownChats]):
+ * the chats it had last time and its starred and found ones, read one by one. An account with
+ * thousands of chats waited for its whole list before Home showed anything (HX8). The gate (the
+ * kids lock and the added chats) applies to these as to the list.
+ */
+@Composable
+private fun rememberHomeChatList(model: HomeViewModel, chats: List<ChatSummary>, favourites: Set<Long>, recent: List<MediaItem>?): List<ChatSummary> {
+    val own by model.ownChats.collectAsState()
+    val allowed by com.lumiere.app.data.ChatGate.browsing.collectAsState()
+    val kids by com.lumiere.app.data.ChatGate.allowed.collectAsState()
+    val listMissing = chats.isEmpty()
+    LaunchedEffect(listMissing, favourites, recent) {
+        if (!listMissing) return@LaunchedEffect
+        val found = recent.orEmpty().asSequence().map { it.chatId }.distinct().take(HomeRows.AUTO_CHATS * 4).toList()
+        model.learnChats(favourites + found)
+    }
+    if (!listMissing) return chats
+    // The starred chats the viewer did not add stay (HX86), the kids lock still applies.
+    return remember(own, allowed, kids, favourites) {
+        if (allowed == kids) com.lumiere.app.data.KidsLock.chats(own, allowed)
+        else com.lumiere.app.data.KidsLock.chats(own, kids).filter { com.lumiere.app.data.AddedChats.shows(allowed, it.id) || it.id in favourites }
+    }
+}
+
+/** Home's chats as last picked and what the rows were built from, so a change that alters neither builds nothing. */
+private class HomeChatsMemo {
+    /** What [home] was picked from. */
+    var key: List<Any?>? = null
+    var home: List<ChatSummary>? = null
+
+    /** The added chats Recently added reads, as picked with [home]; null for Home's own chats. */
+    var recentFrom: List<Long>? = null
+
+    /** What the rows on screen were built from. */
+    var built: List<Any?>? = null
+
+    /**
+     * Whether [then] and [now] are the same inputs, by identity (a flag, a number or the starred set by value):
+     * comparing the chat lists item by item would put the main thread's work back.
+     */
+    fun same(then: List<Any?>?, now: List<Any?>): Boolean {
+        then ?: return false
+        return then.size == now.size && then.indices.all { i ->
+            val a = then[i]
+            val b = now[i]
+            a === b || ((a is Boolean || a is Number || a is Set<*> || a is HomeLayout) && a == b)
+        }
+    }
+}
+
+/**
+ * Looks up the posters of the first tiles in each row, and fetches them, before the rows are
+ * drawn: a row a screen down is sharp when it scrolls in rather than starting its lookups then.
+ * A handful per row, two lookups at a time, only while lookups are on and no video plays
+ * ([HomeViewModel.untilIdle]). Everything it finds
+ * lands in [OnlineMetadata]'s memory and disk caches, which the tiles read on their first frame.
+ */
+@Composable
+private fun PrefetchHomeArt(rows: List<HomeRow>, model: HomeViewModel) {
+    val online = com.lumiere.app.online.OnlineMetadata.current ?: return
+    val settings by online.settings.collectAsState()
+    if (!settings.enabled) return
+    val items = remember(rows) {
+        rows.flatMap { row ->
+            val entries = when (row) {
+                is HomeRow.Chat -> row.entries
+                is HomeRow.Recent -> row.entries
+                else -> emptyList()
+            }
+            // The carousel's pages want their title logos too.
+            val logo = row is HomeRow.Recent
+            entries.take(if (logo) com.lumiere.app.data.HomeFeatured.LIMIT else PREFETCH_PER_ROW).map { entry ->
+                when (entry) {
+                    is com.lumiere.app.data.ShelfEntry.File -> Ahead(entry.item, show = false, logo = logo)
+                    is com.lumiere.app.data.ShelfEntry.Show -> Ahead(entry.series.cover, show = true, logo = logo)
+                }
+            }
+        }.distinctBy { it.item.id }
+            // The carousel's first: it is the top of Home, and its logos are what a page turn shows.
+            .sortedByDescending { it.logo }
+    }
+    LaunchedEffect(items) {
+        val gate = Semaphore(PREFETCH_PARALLEL)
+        kotlinx.coroutines.coroutineScope {
+            items.forEach { (item, show, logo) ->
+                launch(Dispatchers.IO) {
+                    gate.withPermit {
+                        // Not while a video plays: Home stays composed under the player, and a
+                        // row that changed meanwhile set off lookups, downloads and decodes that
+                        // took the line and a weak CPU from playback. They go on once it stops.
+                        model.untilIdle()
+                        val query = com.lumiere.app.data.VideoCorrections.queryOf(item)
+                            ?.let { if (show) it.showOnly() else it } ?: return@withPermit
+                        val known = (online.peek(query) as? com.lumiere.app.online.MetaResult.Found)?.info
+                        if (known != null && !logo) return@withPermit
+                        val info = known ?: (online.lookup(query) as? com.lumiere.app.online.MetaResult.Found)?.info ?: return@withPermit
+                        if (known == null) info.posterUrl?.let { runCatching { online.image(it) } }
+                        // Decoded too, not only fetched: a page turned to has its logo on the first frame.
+                        if (logo) com.lumiere.app.ui.online.prefetchTitleLogo(info)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** A tile looked up ahead: a show by its name alone, and the carousel's with its title logo. */
+private data class Ahead(val item: com.lumiere.app.data.MediaItem, val show: Boolean, val logo: Boolean)
+
+/** Tiles per row whose posters are looked up ahead: a phone's screen width and a little more. */
+private const val PREFETCH_PER_ROW = 4
+
+/** Lookups ahead at once, under the tiles' own: TMDB's spacing is shared with them. */
+private const val PREFETCH_PARALLEL = 2
