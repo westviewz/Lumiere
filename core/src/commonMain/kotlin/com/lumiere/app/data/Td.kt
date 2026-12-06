@@ -42,7 +42,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asSharedFlow
@@ -66,6 +68,8 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
+import java.util.Collections
+import java.util.IdentityHashMap
 import java.util.concurrent.atomic.AtomicLong
 
 private const val TAG = "Td"
@@ -309,6 +313,11 @@ object Td {
 
     @Volatile
     private var startedDatabaseDir: File? = null
+
+    private val clientDirs: MutableMap<TdlClient, File> = Collections.synchronizedMap(IdentityHashMap())
+
+    @Volatile
+    private var activeMigration: Job? = null
 
     /**
      * The platform's own folders, as [start] or [restart] had them. [currentPaths] is the open
@@ -691,6 +700,11 @@ object Td {
             }
 
             closed.await()
+            activeMigration?.let { job ->
+                withTimeoutOrNull(2_000) { job.cancelAndJoin() } ?: job.cancel()
+            }
+            activeMigration = null
+            clientDirs.remove(td)
             updates.cancel()
             posted.cancel()
             edited.cancel()
@@ -1041,29 +1055,35 @@ object Td {
             return
         }
         val binlog = File(paths.databaseDir, "td.binlog")
-        val onDisk = runCatching { binlog.isFile }.getOrDefault(false)
+        val sqlite = File(paths.databaseDir, "db.sqlite")
+        val onDisk = runCatching { binlog.isFile || sqlite.isFile }.getOrDefault(false)
         databaseAtStart = onDisk
         Logger.i(TAG, if (onDisk) "TDLib's database is on the disk (${binlog.length() / 1024} KB)" else "TDLib's database is not on the disk")
-        val startKey = TdDatabaseKey.resolveForStart(paths.databaseDir, legacyDbExists = onDisk)
-        var result = sendTdlibParameters(td, paths, startKey.key)
-        if (startKey.usedPending) {
-            if (result is TdlResult.Success) {
-                TdDatabaseKey.confirmPending(paths.databaseDir)
-            } else {
-                TdDatabaseKey.discardPending(paths.databaseDir)
-                result = sendTdlibParameters(td, paths, ByteArray(0))
+        TdDatabaseKey.withDirLock(paths.databaseDir) {
+            when (val startKey = TdDatabaseKey.resolveForStart(paths.databaseDir, legacyDbExists = onDisk, requireSealed = true)) {
+                is TdDatabaseKey.StartKeyResult.UnreadableKey -> {
+                    Logger.w(TAG, "TDLib database encryption key unreadable: ${startKey.reason}")
+                    _auth.value = AuthState.Failed(L.errorsStartRejected(startKey.reason))
+                    return@withDirLock
+                }
+                is TdDatabaseKey.StartKeyResult.Ready -> {
+                    val result = TdDatabaseKey.applyPendingRecovery(paths.databaseDir, startKey) { key ->
+                        sendTdlibParameters(td, paths, key)
+                    }
+                    if (result is TdlResult.Failure) {
+                        Logger.w(TAG, "TDLib refused its parameters: ${result.message}")
+                        _auth.value = AuthState.Failed(StartFailures.describeRejected(result.message))
+                        return@withDirLock
+                    }
+                    clientDirs[td] = paths.databaseDir
+                    startedDatabaseDir = paths.databaseDir
+                    // Both are answered from TDLib's own database, so they work with no line to Telegram:
+                    // the network this device is on, and whether a stored proxy is switched on.
+                    scope.launch { tellNetworkType(td) }
+                    scope.launch { refreshProxyOn(td) }
+                }
             }
         }
-        if (result is TdlResult.Failure) {
-            Logger.w(TAG, "TDLib refused its parameters: ${result.message}")
-            _auth.value = AuthState.Failed(StartFailures.describeRejected(result.message))
-            return
-        }
-        startedDatabaseDir = paths.databaseDir
-        // Both are answered from TDLib's own database, so they work with no line to Telegram:
-        // the network this device is on, and whether a stored proxy is switched on.
-        scope.launch { tellNetworkType(td) }
-        scope.launch { refreshProxyOn(td) }
     }
 
     private suspend fun sendTdlibParameters(td: TdlClient, paths: Paths, encryptionKey: ByteArray) = td.setTdlibParameters(
@@ -1084,7 +1104,17 @@ object Td {
     )
 
     private suspend fun onReady(td: TdlClient) {
-        startedDatabaseDir?.let { dbDir -> scope.launch { TdDatabaseKey.migrateIfNeeded(dbDir, td) } }
+        val dbDir = clientDirs[td] ?: startedDatabaseDir
+        if (dbDir != null) {
+            activeMigration = scope.launch {
+                TdDatabaseKey.migrateIfNeeded(
+                    databaseDir = dbDir,
+                    td = td,
+                    requireSealed = true,
+                    canProceed = { td === current && td !== retiring },
+                )
+            }
+        }
         // Cheap wins on a 1 GB stick: no animated stickers or presence chatter we never render.
         runCatching {
             td.setOption("ignore_inline_thumbnails", OptionValueBoolean(false))

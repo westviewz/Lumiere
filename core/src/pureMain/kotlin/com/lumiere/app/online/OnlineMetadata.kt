@@ -111,14 +111,20 @@ class OnlineMetadata(
     fun setSkipMode(group: SkipGroup, mode: SkipMode) = store.update { it.copy(skipModes = it.skipModes.with(group, mode)) }
 
     /** The viewer's own TMDB key; blank goes back to the build's. A new key gets a fresh chance. */
-    fun setOwnKey(key: String) = store.update { it.copy(ownKey = key.trim(), refusedKey = "", refusedAt = 0) }
+    fun setOwnKey(key: String) {
+        val trimmed = key.trim()
+        val clear = if (trimmed.isEmpty()) setOf("own_key", "refused_key") else emptySet()
+        store.updateCredentials(clear) { it.copy(ownKey = trimmed, refusedKey = "", refusedAt = 0) }
+    }
 
     /**
      * The viewer's own OMDb key; blank goes back to the build's. A new key gets a fresh chance:
      * the pause is lifted, and pages whose scores came from Wikidata alone ask OMDb on the next visit.
      */
     fun setOmdbKey(key: String) {
-        store.update { it.copy(omdbKey = key.trim(), omdbRefusedKey = "") }
+        val trimmed = key.trim()
+        val clear = if (trimmed.isEmpty()) setOf("omdb_key", "omdb_refused_key") else emptySet()
+        store.updateCredentials(clear) { it.copy(omdbKey = trimmed, omdbRefusedKey = "") }
         omdbPausedUntil = 0
     }
 

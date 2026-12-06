@@ -9,6 +9,13 @@ interface MetaSettingsStore {
 
     /** Applies [change] and keeps the result, when it differs. */
     fun update(change: (MetaSettings) -> MetaSettings)
+
+    /**
+     * Applies [change], explicitly clearing any locked encrypted credentials named in [clearKeys].
+     * Unrelated updates preserve locked encrypted values on disk rather than erasing them.
+     */
+    fun updateCredentials(clearKeys: Set<String> = emptySet(), change: (MetaSettings) -> MetaSettings) =
+        update(change)
 }
 
 /**

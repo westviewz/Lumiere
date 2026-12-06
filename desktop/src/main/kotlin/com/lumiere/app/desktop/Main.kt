@@ -676,7 +676,7 @@ fun DesktopTheme(settings: SettingsStore, content: @Composable () -> Unit) {
 internal fun desktopOnlineSubtitles(): OnlineSubtitles = OnlineSubtitles(
     apiKey = BuildInfo.OPENSUBTITLES_API_KEY,
     msoneKey = BuildInfo.MSONE_GATEWAY_KEY,
-    store = OnlineSubtitlesStore(java.io.File(DesktopPaths.dataDir, "online-subtitles.properties")),
+    store = OnlineSubtitlesStore(java.io.File(DesktopPaths.dataDir, "online-subtitles.properties"), requireEncrypted = true),
     cache = SubtitleCache(java.io.File(DesktopPaths.cacheDir, "online-subtitles")),
     appVersion = BuildInfo.VERSION,
     picks = com.lumiere.app.online.SubtitlePicks(java.io.File(DesktopPaths.dataDir, "online-subtitle-picks.json")),
@@ -688,7 +688,7 @@ internal fun desktopOnlineSubtitles(): OnlineSubtitles = OnlineSubtitles(
  */
 internal fun desktopOnlineMetadata(): OnlineMetadata = OnlineMetadata(
     buildKey = BuildInfo.TMDB_API_KEY,
-    store = MetadataStore(java.io.File(DesktopPaths.dataDir, "online-metadata.properties")),
+    store = MetadataStore(java.io.File(DesktopPaths.dataDir, "online-metadata.properties"), requireEncrypted = true),
     cache = MetadataCache(java.io.File(DesktopPaths.cacheDir, "online-metadata")),
     appVersion = BuildInfo.VERSION,
     omdbKey = BuildInfo.OMDB_API_KEY,

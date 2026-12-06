@@ -151,12 +151,13 @@ class SelfUpdate(
         val asset = assetFor(kind)?.let(release.assets::get)
             ?: error(retiredLine(kind, release) ?: L.updateNoAsset(kind.label))
         val assetName = UpdateFeed.requireSafeFilePart(asset.name, "asset name")
+        val safeVersion = UpdateFeed.requireSafeFilePart(release.version, "version")
 
         workDir.mkdirs()
         workDir.listFiles()?.forEach { if (it.name != assetName) it.deleteRecursively() }
         _progress.value = UpdateProgress.Downloading(null)
-        val expected = asset.sha256
-            ?: release.checksumsUrl?.let { expectedSha256(String(httpGet(it).readBytes()), assetName) }
+        val expected = asset.sha256?.takeIf(UpdateFeed::isValidSha256)
+            ?: release.checksumsUrl?.let { expectedSha256(httpGetTextLimited(it), assetName) }
             ?: error(L.updateNoChecksum(assetName))
         val file = File(workDir, assetName)
         require(file.canonicalFile.parentFile == workDir.canonicalFile) { "Unsafe update path" }
@@ -170,7 +171,7 @@ class SelfUpdate(
         }
 
         when (kind) {
-            InstallKind.WindowsMsi -> stageMsi(file, release.version)
+            InstallKind.WindowsMsi -> stageMsi(file, safeVersion)
             InstallKind.WindowsPortable -> stagePortable(file)
             InstallKind.AppImage -> replaceAppImage(file)
             InstallKind.Deb, InstallKind.Rpm -> installPackage(file)
@@ -289,35 +290,48 @@ class SelfUpdate(
         val part = File(target.parentFile, target.name + ".part")
         val connection = open(url)
         try {
-            val total = connection.contentLengthLong.takeIf { it > 0 }
-            connection.inputStream.use { input ->
-                part.outputStream().use { output ->
-                    val buffer = ByteArray(64 * 1024)
-                    var done = 0L
-                    var lastShown = -1
-                    while (true) {
-                        val n = input.read(buffer)
-                        if (n < 0) break
-                        output.write(buffer, 0, n)
-                        done += n
-                        if (total != null) {
-                            val percent = (done * 100 / total).toInt()
-                            if (percent != lastShown) {
-                                lastShown = percent
-                                _progress.value = UpdateProgress.Downloading(done.toFloat() / total)
+            try {
+                val total = connection.contentLengthLong.takeIf { it > 0 }
+                connection.inputStream.use { input ->
+                    part.outputStream().use { output ->
+                        val buffer = ByteArray(64 * 1024)
+                        var done = 0L
+                        var lastShown = -1
+                        while (true) {
+                            val n = input.read(buffer)
+                            if (n < 0) break
+                            output.write(buffer, 0, n)
+                            done += n
+                            if (total != null) {
+                                val percent = (done * 100 / total).toInt()
+                                if (percent != lastShown) {
+                                    lastShown = percent
+                                    _progress.value = UpdateProgress.Downloading(done.toFloat() / total)
+                                }
                             }
                         }
                     }
                 }
+            } finally {
+                connection.disconnect()
             }
+            target.delete()
+            if (!part.renameTo(target)) error(L.updateCouldNotSave)
+        } catch (e: Throwable) {
+            part.delete()
+            target.delete()
+            throw e
+        }
+    }
+
+    private fun httpGetTextLimited(url: String): String {
+        val connection = open(url)
+        return try {
+            connection.inputStream.use { UpdateFeed.readTextLimited(it) }
         } finally {
             connection.disconnect()
         }
-        target.delete()
-        if (!part.renameTo(target)) error(L.updateCouldNotSave)
     }
-
-    private fun httpGet(url: String) = open(url).inputStream
 
     private fun open(url: String): HttpURLConnection {
         val connection = UpdateFeed.openHttps(
@@ -369,8 +383,8 @@ class SelfUpdate(
 
         /** Whether [file] is [dir] or somewhere under it, ignoring case as Windows does. */
         internal fun inside(file: File, dir: File): Boolean {
-            val path = file.absoluteFile.normalize().path
-            val base = dir.absoluteFile.normalize().path
+            val path = runCatching { file.canonicalFile.path }.getOrElse { file.absoluteFile.normalize().path }
+            val base = runCatching { dir.canonicalFile.path }.getOrElse { dir.absoluteFile.normalize().path }
             return path.equals(base, ignoreCase = true) || path.startsWith(base + File.separator, ignoreCase = true)
         }
 
@@ -551,7 +565,8 @@ class SelfUpdate(
                 for (entry in z.entries()) {
                     val out = File(root, entry.name).canonicalFile
                     // A zip entry may not climb out of the folder it is unpacked into.
-                    if (!out.path.startsWith(root.path + File.separator) && out != root) error("Unsafe path in zip: ${entry.name}")
+                    val contained = out.path.startsWith(root.path + File.separator, ignoreCase = OsInfo.isWindows) || out == root
+                    if (!contained) error("Unsafe path in zip: ${entry.name}")
                     if (entry.isDirectory) {
                         out.mkdirs()
                     } else {

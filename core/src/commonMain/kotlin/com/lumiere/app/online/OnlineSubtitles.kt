@@ -146,7 +146,7 @@ class OnlineSubtitles(
     suspend fun signOut() {
         val a = store.now
         if (a.signedIn && !keyRefused(a)) runCatching { api.logout(a.token, a.host) }
-        store.update {
+        store.update(setOf("token")) {
             it.copy(username = "", token = "", host = OpenSubtitlesApi.DEFAULT_HOST, allowed = 0, remaining = -1, resetAt = 0, expired = false)
         }
     }
@@ -167,7 +167,9 @@ class OnlineSubtitles(
             store.update { it.copy(msoneShown = shown) }
             return shown
         }
-        store.update { it.copy(subdlKey = key.trim(), subdlRefused = false) }
+        val trimmed = key.trim()
+        val clear = if (trimmed.isEmpty()) setOf("subdl_key") else emptySet()
+        store.update(clear) { it.copy(subdlKey = trimmed, subdlRefused = false) }
         return null
     }
 
@@ -196,11 +198,12 @@ class OnlineSubtitles(
     }
 
     private fun applySubMaker(base: String) {
-        if (base == store.now.submakerBase) return
+        if (base == store.now.submakerBase && !(base.isEmpty() && store.hasLockedSecret("submaker_base"))) return
         SubMakerSecret.register(base)
         translations.cancelAll()
         submakerKept = null
-        store.update { it.copy(submakerBase = base) }
+        val clear = if (base.isEmpty()) setOf("submaker_base") else emptySet()
+        store.update(clear) { it.copy(submakerBase = base) }
     }
 
     /** Asks the addon's manifest whether the saved address is one that serves subtitles: null when it is, else why not. */
@@ -492,7 +495,7 @@ class OnlineSubtitles(
                 DownloadResult.Failed(SubtitleNotice.QuotaUsed(reset))
             }
             Reply.Unauthorized -> {
-                store.update { it.copy(token = "", expired = true) }
+                store.update(setOf("token")) { it.copy(token = "", expired = true) }
                 DownloadResult.Failed(SubtitleNotice.SignInExpired)
             }
             Reply.Forbidden -> {

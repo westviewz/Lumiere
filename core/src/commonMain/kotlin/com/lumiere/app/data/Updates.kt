@@ -9,6 +9,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URI
 import java.security.MessageDigest
 
 /** Where the update machinery is, for the side bar item, the popup and the Settings rows. */
@@ -208,7 +210,15 @@ object Updates {
      * Android passes its cache directory: once the system has installed the APK there is no reason
      * to keep a second copy of the app around on a stick with eight gigabytes on it.
      */
-    suspend fun download(release: Release, dir: File, installing: Boolean = false): File? {
+    suspend fun download(release: Release, dir: File, installing: Boolean = false): File? =
+        downloadWithOpener(release, dir, installing) { url, headers -> UpdateFeed.openHttps(url, headers) }
+
+    internal suspend fun downloadWithOpener(
+        release: Release,
+        dir: File,
+        installing: Boolean = false,
+        opener: (String, Map<String, String>) -> HttpURLConnection,
+    ): File? {
         if (!enabled) return null
         val asset = apkFor(release)
         if (asset == null) {
@@ -223,6 +233,9 @@ object Updates {
 
         val attempt = withContext(Dispatchers.IO) {
             runCatching {
+                UpdateFeed.validateUpdateUri(URI(asset.url))
+                release.checksumsUrl?.let { UpdateFeed.validateUpdateUri(URI(it)) }
+
                 dir.mkdirs()
                 // One file, overwritten: a half-finished download from last time is worthless.
                 dir.listFiles()?.forEach { it.delete() }
@@ -230,60 +243,70 @@ object Updates {
                 val target = File(dir, "Lumiere-$safeVersion.apk")
                 require(target.canonicalFile.parentFile == dir.canonicalFile) { "Unsafe update destination" }
 
-                val expectedSha = asset.sha256 ?: release.checksumsUrl?.let { sumsUrl ->
-                    val sumsConn = UpdateFeed.openHttps(sumsUrl, mapOf("User-Agent" to userAgent))
-                    try {
-                        if (sumsConn.responseCode in 200..299) {
-                            UpdateFeed.expectedSha256(sumsConn.inputStream.bufferedReader().readText(), asset.name)
-                        } else {
-                            null
+                val headers = mapOf("User-Agent" to userAgent)
+                val expectedSha = asset.sha256?.takeIf(UpdateFeed::isValidSha256)
+                    ?: release.checksumsUrl?.let { sumsUrl ->
+                        val sumsConn = opener(sumsUrl, headers)
+                        try {
+                            if (sumsConn.responseCode in 200..299) {
+                                UpdateFeed.expectedSha256(
+                                    UpdateFeed.readTextLimited(sumsConn.inputStream),
+                                    asset.name,
+                                )
+                            } else {
+                                null
+                            }
+                        } finally {
+                            sumsConn.disconnect()
                         }
-                    } finally {
-                        sumsConn.disconnect()
                     }
-                }
+                    ?: throw UpdateFailure(L.updateNoChecksum(asset.name))
 
-                val connection = UpdateFeed.openHttps(asset.url, mapOf("User-Agent" to userAgent))
+                val connection = opener(asset.url, headers)
                 val digest = MessageDigest.getInstance("SHA-256")
                 try {
-                    if (connection.responseCode !in 200..299) {
-                        throw IOException("HTTP ${connection.responseCode}")
-                    }
-                    connection.inputStream.use { input ->
-                        // Read from the header rather than contentLengthLong, which Android has
-                        // only from 7.0; the app installs on Android 6.
-                        val total = connection.getHeaderField("Content-Length")?.toLongOrNull()?.takeIf { it > 0 } ?: asset.size
-                        target.outputStream().use { output ->
-                            val buffer = ByteArray(64 * 1024)
-                            var done = 0L
-                            // The state is drawn by the shell, so it moves a whole percent at a time: a 64 KB chunk
-                            // is a thousand changes to one APK, each a new value for every screen showing it.
-                            var shownPercent = -1
-                            while (true) {
-                                val read = input.read(buffer)
-                                if (read < 0) break
-                                output.write(buffer, 0, read)
-                                digest.update(buffer, 0, read)
-                                done += read
-                                if (total > 0) {
-                                    val percent = (done * 100 / total).toInt()
-                                    if (percent != shownPercent) {
-                                        shownPercent = percent
-                                        _state.value = UpdateState.Downloading(release, done.toFloat() / total)
+                    try {
+                        if (connection.responseCode !in 200..299) {
+                            throw IOException("HTTP ${connection.responseCode}")
+                        }
+                        connection.inputStream.use { input ->
+                            // Read from the header rather than contentLengthLong, which Android has
+                            // only from 7.0; the app installs on Android 6.
+                            val total = connection.getHeaderField("Content-Length")?.toLongOrNull()?.takeIf { it > 0 } ?: asset.size
+                            target.outputStream().use { output ->
+                                val buffer = ByteArray(64 * 1024)
+                                var done = 0L
+                                // The state is drawn by the shell, so it moves a whole percent at a time: a 64 KB chunk
+                                // is a thousand changes to one APK, each a new value for every screen showing it.
+                                var shownPercent = -1
+                                while (true) {
+                                    val read = input.read(buffer)
+                                    if (read < 0) break
+                                    output.write(buffer, 0, read)
+                                    digest.update(buffer, 0, read)
+                                    done += read
+                                    if (total > 0) {
+                                        val percent = (done * 100 / total).toInt()
+                                        if (percent != shownPercent) {
+                                            shownPercent = percent
+                                            _state.value = UpdateState.Downloading(release, done.toFloat() / total)
+                                        }
                                     }
                                 }
                             }
                         }
+                    } finally {
+                        connection.disconnect()
                     }
-                } finally {
-                    connection.disconnect()
-                }
-                val actual = digest.digest().joinToString("") { "%02x".format(it) }
-                if (expectedSha != null && !actual.equals(expectedSha, ignoreCase = true)) {
+                    val actual = digest.digest().joinToString("") { "%02x".format(it) }
+                    if (!UpdateFeed.isValidSha256(expectedSha) || !actual.equals(expectedSha, ignoreCase = true)) {
+                        throw UpdateFailure(UpdateWords.DAMAGED)
+                    }
+                    target
+                } catch (e: Throwable) {
                     target.delete()
-                    throw UpdateFailure(UpdateWords.DAMAGED)
+                    throw e
                 }
-                target
             }
         }
         attempt.exceptionOrNull()?.let { Logger.w(TAG, "Update download failed", it) }

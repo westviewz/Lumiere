@@ -2,6 +2,16 @@
 
 All notable changes to Lumiere are documented in this file.
 
+## [1.4.2] - 2026-12-07
+
+Security remediation release addressing all findings from Security Regression Audit Round 2.
+
+### Security
+- **Master Key & Credential Preservation:** Prevented corrupted or unreadable `.master.key` files from being overwritten on desktop (`DesktopSecretCodec`), and preserved locked `enc:v1:` API tokens/credentials across unrelated preference updates until explicit user action (`MetadataStore`, `OnlineSubtitlesStore`).
+- **Fail-Closed Encryption & Desktop Keyring Support:** Removed silent plaintext fallbacks across `SecretCodec`, `AndroidSecretCodec`, and Windows DPAPI, enforced owner-only NTFS ACLs (`AclFileAttributeView`) alongside restrictive atomic temp-file creation (`SecretFiles`), integrated macOS Keychain and Linux Secret Service where available, and enabled `DesktopSecretCodec` in `DevPlayerMain`.
+- **TDLib Encryption Lifecycle & Concurrency:** Separated unreadable `.db.key` / `.db.key.pending` errors from legacy unencrypted databases, made fresh key persistence failures fatal before database creation, improved `.db.key.pending` recovery safety, and synchronized `TdDatabaseKey.migrateIfNeeded` against `Td` profile switches and restarts.
+- **Updater Hardening:** Enforced exact GitHub hostname allowlisting (`UpdateFeed.openHttps`), blocked IP literals and URI userinfo across initial URLs and redirects, stripped sensitive cross-origin redirect headers, capped checksum response sizes (`256 KB`), enforced strict SHA-256 hex validation and fail-closed verification in Android `Updates.download`, and tightened filename/Windows reserved-name checks (`requireSafeFilePart`, `ReleaseAsset.name`).
+
 ## [1.4.1] - 2026-12-07
 
 Security hardening and Windows desktop / CI cleanup release.

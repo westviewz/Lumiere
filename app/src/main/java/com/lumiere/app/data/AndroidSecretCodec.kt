@@ -11,20 +11,22 @@ import javax.crypto.SecretKey
 
 /**
  * Hardware/OS-backed Android Keystore wrapper for encrypting local tokens and the TDLib database
- * key on API 23+. Falls back cleanly to null key only in unit-test environments without KeyStore.
+ * key on API 23+. Fails closed via [com.lumiere.app.platform.SecretCodecException] if Keystore
+ * encryption cannot be performed.
  */
 object AndroidSecretCodec {
     private const val PROVIDER = "AndroidKeyStore"
     private const val ALIAS = "lumiere_local_secrets_v1"
     private const val TAG = "AndroidSecretCodec"
 
-    fun create(): SecretCodec = AesGcmSecretCodec(::getOrCreateKey)
+    fun create(keyProvider: () -> SecretKey? = ::getOrCreateKey): SecretCodec =
+        AesGcmSecretCodec(keyProvider)
 
     @Synchronized
-    private fun getOrCreateKey(): SecretKey? = runCatching {
-        val ks = KeyStore.getInstance(PROVIDER).apply { load(null) }
+    internal fun getOrCreateKey(provider: String = PROVIDER): SecretKey? = runCatching {
+        val ks = KeyStore.getInstance(provider).apply { load(null) }
         (ks.getKey(ALIAS, null) as? SecretKey)?.let { return@runCatching it }
-        val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, PROVIDER)
+        val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, provider)
         val spec = KeyGenParameterSpec.Builder(
             ALIAS,
             KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,

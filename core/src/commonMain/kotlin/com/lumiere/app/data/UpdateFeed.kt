@@ -4,9 +4,12 @@ import com.lumiere.app.i18n.L
 import com.lumiere.app.platform.Logger
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URI
+import java.util.Locale
 
 /** A failure the viewer can be told about in words, rather than as "something went wrong". */
 internal class UpdateFailure(val text: String) : java.io.IOException(text)
@@ -17,7 +20,7 @@ data class ReleaseAsset(
     val sha256: String? = null,
     val size: Long = 0,
 ) {
-    val name: String get() = url.substringAfterLast('/')
+    val name: String get() = url.substringBefore('#').substringBefore('?').substringAfterLast('/')
 }
 
 /**
@@ -119,7 +122,7 @@ object UpdateFeed {
                     key,
                     ReleaseAsset(
                         url = url,
-                        sha256 = asset.optString("sha256").takeIf { it.length == 64 },
+                        sha256 = asset.optString("sha256").takeIf(::isValidSha256),
                         size = asset.optLong("size"),
                     ),
                 )
@@ -173,7 +176,9 @@ object UpdateFeed {
                 val url = asset.optString("browser_download_url").takeIf { it.isNotBlank() } ?: continue
                 // "starter" while it is still being uploaded; older answers leave the field out.
                 if (asset.optString("state", "uploaded") != "uploaded") continue
-                val name = asset.optString("name").ifBlank { url.substringAfterLast('/') }
+                val name = asset.optString("name").ifBlank {
+                    url.substringBefore('#').substringBefore('?').substringAfterLast('/')
+                }
                 if (name.startsWith("SHA256SUMS") && name.endsWith(".txt")) checksums = url
                 val key = keyFor(name) ?: continue
                 if (containsKey(key)) continue
@@ -181,7 +186,7 @@ object UpdateFeed {
                     key,
                     ReleaseAsset(
                         url = url,
-                        sha256 = asset.optString("digest").removePrefix("sha256:").takeIf { it.length == 64 },
+                        sha256 = asset.optString("digest").removePrefix("sha256:").takeIf(::isValidSha256),
                         size = asset.optLong("size"),
                     ),
                 )
@@ -304,64 +309,145 @@ object UpdateFeed {
             (if (pre.isEmpty()) emptyList() else pre.split('.'))
     }
 
-    /** The hash `sha256sum` wrote for [name] ("<hash>  <name>", or "<hash> *<name>" in binary mode). */
-    fun expectedSha256(sums: String, name: String): String? = sums.lineSequence()
-        .map { it.trim() }
-        .mapNotNull { line ->
-            val hash = line.substringBefore(' ')
-            val file = line.substringAfter(' ').trim().removePrefix("*")
-            if (file == name && hash.length == 64 && hash.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) hash else null
-        }
-        .firstOrNull()
+    /** True when [value] is a 64-character hexadecimal SHA-256 digest. */
+    fun isValidSha256(value: String): Boolean = SHA256_HEX.matches(value)
+
+    /**
+     * The hash `sha256sum` wrote for [name] ("<hash>  <name>", or "<hash> *<name>" in binary mode).
+     * Returns null when missing, malformed, or conflicting hashes appear for [name].
+     */
+    fun expectedSha256(sums: String, name: String): String? {
+        val matches = sums.lineSequence()
+            .map { it.trim() }
+            .mapNotNull { line ->
+                val sep = line.indexOf(' ')
+                if (sep <= 0) return@mapNotNull null
+                val hash = line.substring(0, sep)
+                if (!isValidSha256(hash)) return@mapNotNull null
+                val file = line.substring(sep).trim().removePrefix("*")
+                if (file == name) hash else null
+            }
+            .toList()
+        if (matches.isEmpty()) return null
+        val distinct = matches.distinctBy { it.lowercase(Locale.ROOT) }
+        return if (distinct.size == 1) matches.first() else null
+    }
 
     /**
      * Validates a single file-name component derived from release metadata (`version`, `asset.name`)
-     * so malformed feed responses cannot traverse outside the download folder.
+     * so malformed feed responses cannot traverse outside the download folder or hit reserved Windows names.
      */
     fun requireSafeFilePart(raw: String, label: String = "name"): String {
         val clean = raw.trim()
+        val baseName = clean.substringBefore('.').uppercase(Locale.ROOT)
         require(
             clean.isNotEmpty() &&
                 !clean.startsWith(".") &&
+                !clean.endsWith(".") &&
                 ".." !in clean &&
                 '/' !in clean &&
                 '\\' !in clean &&
-                clean.none { it.isISOControl() },
+                SAFE_FILE_PART.matches(clean) &&
+                baseName !in WINDOWS_RESERVED_NAMES,
         ) { "Unsafe update $label: $raw" }
         return clean
     }
 
+    /** Validates that [uri] uses HTTPS, has no userinfo, is not an IP literal, and matches [allowedHosts]. */
+    internal fun validateUpdateUri(
+        uri: URI,
+        allowedHosts: Set<String> = ALLOWED_HOSTS,
+    ): URI {
+        if (!uri.scheme.equals("https", ignoreCase = true)) {
+            throw IOException("Refused non-HTTPS update URL: ${uri.scheme}")
+        }
+        if (uri.userInfo != null || uri.rawUserInfo != null) {
+            throw IOException("Refused update URL with userinfo")
+        }
+        val host = uri.host?.lowercase(Locale.ROOT)?.trimEnd('.')
+            ?.takeIf { it.isNotEmpty() }
+            ?: throw IOException("Refused update URL without host")
+        if (':' in host || '[' in host || ']' in host || IPV4_LITERAL.matches(host) || host.all(Char::isDigit)) {
+            throw IOException("Refused IP literal update host: $host")
+        }
+        if (host !in allowedHosts) {
+            throw IOException("Refused untrusted update host: $host")
+        }
+        return uri
+    }
+
+    /** Reads UTF-8 text from [input], failing if more than [maxBytes] are sent. */
+    fun readTextLimited(input: InputStream, maxBytes: Int = MAX_CHECKSUM_BYTES): String {
+        val out = ByteArrayOutputStream()
+        val buffer = ByteArray(8 * 1024)
+        var total = 0
+        while (true) {
+            val read = input.read(buffer)
+            if (read < 0) break
+            total += read
+            if (total > maxBytes) {
+                throw IOException("Update metadata exceeded $maxBytes bytes")
+            }
+            out.write(buffer, 0, read)
+        }
+        return out.toString(Charsets.UTF_8.name())
+    }
+
     /**
      * Opens an HTTPS connection without automatic redirects, following at most [MAX_REDIRECTS]
-     * redirects and refusing any non-HTTPS URL or HTTP downgrade.
+     * redirects and refusing any non-HTTPS URL, HTTP downgrade, or untrusted host.
      */
     fun openHttps(
         url: String,
         headers: Map<String, String> = emptyMap(),
         connectTimeoutMs: Int = CONNECT_TIMEOUT_MS,
         readTimeoutMs: Int = READ_TIMEOUT_MS,
+    ): HttpURLConnection = openHttps(
+        url = url,
+        headers = headers,
+        connectTimeoutMs = connectTimeoutMs,
+        readTimeoutMs = readTimeoutMs,
+        allowedHosts = ALLOWED_HOSTS,
+        connectionFactory = { uri -> uri.toURL().openConnection() as HttpURLConnection },
+    )
+
+    internal fun openHttps(
+        url: String,
+        headers: Map<String, String> = emptyMap(),
+        connectTimeoutMs: Int = CONNECT_TIMEOUT_MS,
+        readTimeoutMs: Int = READ_TIMEOUT_MS,
+        allowedHosts: Set<String> = ALLOWED_HOSTS,
+        connectionFactory: (URI) -> HttpURLConnection,
     ): HttpURLConnection {
-        var address = URI(url)
+        var address = validateUpdateUri(URI(url), allowedHosts)
+        var activeHeaders = headers
         for (hop in 0..MAX_REDIRECTS) {
-            if (!address.scheme.equals("https", ignoreCase = true)) {
-                throw IOException("Refused non-HTTPS update URL: ${address.scheme}")
-            }
-            val connection = address.toURL().openConnection() as HttpURLConnection
+            val connection = connectionFactory(address)
             connection.connectTimeout = connectTimeoutMs
             connection.readTimeout = readTimeoutMs
             connection.instanceFollowRedirects = false
-            headers.forEach(connection::setRequestProperty)
+            activeHeaders.forEach(connection::setRequestProperty)
             val code = try {
                 connection.responseCode
             } catch (e: Throwable) {
                 connection.disconnect()
                 throw e
             }
-            if (code in 300..399) {
+            if (code in REDIRECT_CODES) {
+                if (hop >= MAX_REDIRECTS) {
+                    connection.disconnect()
+                    throw IOException("Too many redirects for $url")
+                }
                 val location = connection.getHeaderField("Location")
                 connection.disconnect()
-                val next = location?.let { runCatching { address.resolve(it) }.getOrNull() }
+                val nextRaw = location?.let { runCatching { address.resolve(it) }.getOrNull() }
                     ?: throw IOException("Bad redirect from ${address.host}")
+                val next = validateUpdateUri(nextRaw, allowedHosts)
+                if (!next.host.equals(address.host, ignoreCase = true) || next.port != address.port) {
+                    activeHeaders = activeHeaders.filterKeys { key ->
+                        SAFE_CROSS_ORIGIN_HEADERS.any { it.equals(key, ignoreCase = true) }
+                    }
+                }
                 address = next
                 continue
             }
@@ -379,16 +465,35 @@ object UpdateFeed {
                 connection.errorStream?.close()
                 return Answer(code, "")
             }
-            return Answer(code, connection.inputStream.bufferedReader().readText())
+            return Answer(code, readTextLimited(connection.inputStream, MAX_FEED_BYTES))
         } finally {
             connection.disconnect()
         }
     }
 
     private const val TAG = "UpdateFeed"
-    private const val MAX_REDIRECTS = 5
+    internal const val MAX_REDIRECTS = 5
+    internal const val MAX_CHECKSUM_BYTES = 256 * 1024
+    internal const val MAX_FEED_BYTES = 2 * 1024 * 1024
     internal const val CONNECT_TIMEOUT_MS = 8_000
     internal const val READ_TIMEOUT_MS = 20_000
+    private val SHA256_HEX = Regex("^[0-9a-fA-F]{64}$")
+    private val SAFE_FILE_PART = Regex("^[A-Za-z0-9._+-]{1,128}$")
+    private val IPV4_LITERAL = Regex("""^\d{1,3}(\.\d{1,3}){3}$""")
+    private val REDIRECT_CODES = setOf(301, 302, 303, 307, 308)
+    private val SAFE_CROSS_ORIGIN_HEADERS = setOf("User-Agent", "Accept")
+    private val WINDOWS_RESERVED_NAMES = setOf(
+        "CON", "PRN", "AUX", "NUL",
+        "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    )
+    internal val ALLOWED_HOSTS = setOf(
+        "api.github.com",
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+        "github-releases.githubusercontent.com",
+    )
 }
 
 /** What the update popup lists under What's new: [Release.changes], or the notes cut into sentences. */

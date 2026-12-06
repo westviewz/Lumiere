@@ -1,11 +1,15 @@
 package com.lumiere.app.online
 
+import com.lumiere.app.platform.Logger
 import com.lumiere.app.platform.PlatformSecrets
 import com.lumiere.app.platform.SecretCodec
+import com.lumiere.app.platform.SecretCodecException
 import com.lumiere.app.platform.SecretFiles
+import com.lumiere.app.platform.UnprotectResult
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.Properties
 
@@ -72,7 +76,12 @@ data class OnlineAccount(
 class OnlineSubtitlesStore(
     private val file: File,
     private val codec: SecretCodec = PlatformSecrets.codec,
+    private val requireEncrypted: Boolean = false,
 ) {
+
+    private val lockedSecrets = mutableMapOf<String, String>()
+    private val _decryptionFailed = MutableStateFlow(false)
+    val decryptionFailed: StateFlow<Boolean> = _decryptionFailed.asStateFlow()
 
     private val state = MutableStateFlow(load())
 
@@ -80,29 +89,52 @@ class OnlineSubtitlesStore(
 
     val now: OnlineAccount get() = state.value
 
+    fun hasLockedSecret(prop: String): Boolean = prop in lockedSecrets
+
     @Synchronized
-    fun update(change: (OnlineAccount) -> OnlineAccount) {
+    fun update(change: (OnlineAccount) -> OnlineAccount) = update(emptySet(), change)
+
+    @Synchronized
+    fun update(clearCredentials: Set<String>, change: (OnlineAccount) -> OnlineAccount) {
         val next = change(state.value)
-        if (next == state.value) return
-        save(next)
+        val hasRelevantClear = clearCredentials.any { it in lockedSecrets }
+        if (next == state.value && !hasRelevantClear) return
+        save(next, clearCredentials)
         state.value = next
     }
 
     private fun load(): OnlineAccount {
+        if (requireEncrypted && codec === SecretCodec.Plain) {
+            throw SecretCodecException("OnlineSubtitlesStore requires an active SecretCodec")
+        }
         val p = Properties()
         runCatching { if (file.isFile) file.inputStream().use { p.load(it) } }
         fun s(name: String) = p.getProperty(name).orEmpty()
         fun i(name: String, default: Int) = p.getProperty(name)?.toIntOrNull() ?: default
         fun l(name: String) = p.getProperty(name)?.toLongOrNull() ?: 0L
-        val rawToken = s("token")
-        val rawSubdlKey = s("subdl_key")
-        val rawSubmaker = s("submaker_base")
-        val needsMigration = codec !== SecretCodec.Plain && listOf(rawToken, rawSubdlKey, rawSubmaker).any {
-            it.isNotEmpty() && !it.startsWith(SecretCodec.PREFIX)
+        var needsMigration = false
+
+        fun readSecret(prop: String): String {
+            val raw = s(prop)
+            if (raw.isEmpty()) return ""
+            return when (val result = codec.unprotectResult(raw)) {
+                is UnprotectResult.Ok -> {
+                    if (!result.encrypted && codec !== SecretCodec.Plain) {
+                        needsMigration = true
+                    }
+                    result.value
+                }
+                is UnprotectResult.Failed -> {
+                    lockedSecrets[prop] = result.rawStored
+                    Logger.w(TAG, "Preserving unreadable encrypted property '$prop' in ${file.name}")
+                    ""
+                }
+            }
         }
+
         val account = OnlineAccount(
             username = s("username"),
-            token = codec.unprotect(rawToken),
+            token = readSecret("token"),
             host = s("host").ifBlank { OpenSubtitlesApi.DEFAULT_HOST },
             allowed = i("allowed", 0),
             remaining = i("remaining", -1),
@@ -110,7 +142,7 @@ class OnlineSubtitlesStore(
             expired = s("expired") == "true",
             includeMachine = s("include_machine") == "true",
             suggest = s("suggest") == "true",
-            subdlKey = codec.unprotect(rawSubdlKey),
+            subdlKey = readSecret("subdl_key"),
             subdlRefused = s("subdl_refused") == "true",
             rejectedKey = s("rejected_key"),
             rejectedAt = l("rejected_at"),
@@ -121,17 +153,42 @@ class OnlineSubtitlesStore(
             msoneState = MsoneState.of(s("msone_state")),
             msoneMessage = s("msone_message").take(500),
             msoneCheckedAt = l("msone_checked_at"),
-            submakerBase = SubMakerUrl.normalize(codec.unprotect(rawSubmaker)).orEmpty(),
+            submakerBase = SubMakerUrl.normalize(readSecret("submaker_base")).orEmpty(),
             submakerAsked = s("submaker_asked").split('|').map { it.trim() }.filter { it.isNotEmpty() }.take(200).toSet(),
         )
-        if (needsMigration) save(account)
+        _decryptionFailed.value = lockedSecrets.isNotEmpty()
+        if (needsMigration) {
+            runCatching { save(account, emptySet()) }.onFailure { error ->
+                Logger.w(TAG, "Could not migrate plaintext subtitle secrets: ${error.javaClass.simpleName}")
+            }
+        }
         return account
     }
 
-    private fun save(a: OnlineAccount) {
+    private fun save(a: OnlineAccount, clearCredentials: Set<String>) {
+        if (requireEncrypted && codec === SecretCodec.Plain) {
+            throw SecretCodecException("OnlineSubtitlesStore refuses to persist secrets without encryption")
+        }
+        val nextLocked = lockedSecrets.toMutableMap()
+        fun sealSecret(prop: String, plain: String): String {
+            if (plain.isNotEmpty()) {
+                val sealed = codec.protect(plain)
+                if (requireEncrypted && !sealed.startsWith(SecretCodec.PREFIX)) {
+                    throw SecretCodecException("Refused unsealed subtitle secret write")
+                }
+                nextLocked.remove(prop)
+                return sealed
+            }
+            if (prop in clearCredentials) {
+                nextLocked.remove(prop)
+                return ""
+            }
+            return nextLocked[prop] ?: ""
+        }
+
         val p = Properties()
         p["username"] = a.username
-        p["token"] = codec.protect(a.token)
+        p["token"] = sealSecret("token", a.token)
         p["host"] = a.host
         p["allowed"] = a.allowed.toString()
         p["remaining"] = a.remaining.toString()
@@ -139,7 +196,7 @@ class OnlineSubtitlesStore(
         p["expired"] = a.expired.toString()
         p["include_machine"] = a.includeMachine.toString()
         p["suggest"] = a.suggest.toString()
-        p["subdl_key"] = codec.protect(a.subdlKey)
+        p["subdl_key"] = sealSecret("subdl_key", a.subdlKey)
         p["subdl_refused"] = a.subdlRefused.toString()
         p["rejected_key"] = a.rejectedKey
         p["rejected_at"] = a.rejectedAt.toString()
@@ -149,21 +206,17 @@ class OnlineSubtitlesStore(
         p["msone_state"] = a.msoneState.name
         p["msone_message"] = a.msoneMessage
         p["msone_checked_at"] = a.msoneCheckedAt.toString()
-        p["submaker_base"] = codec.protect(a.submakerBase)
+        p["submaker_base"] = sealSecret("submaker_base", a.submakerBase)
         p["submaker_asked"] = a.submakerAsked.joinToString("|")
-        runCatching {
-            file.parentFile?.let { parent ->
-                parent.mkdirs()
-                SecretFiles.setOwnerOnlyDir(parent)
-            }
-            val temp = File(file.parentFile, file.name + ".tmp")
-            temp.outputStream().use { p.store(it, null) }
-            SecretFiles.setOwnerOnly(temp)
-            if (!temp.renameTo(file)) {
-                file.delete()
-                temp.renameTo(file)
-            }
-            SecretFiles.setOwnerOnly(file)
-        }
+        val out = ByteArrayOutputStream()
+        p.store(out, null)
+        SecretFiles.writeAtomicBytes(file, out.toByteArray())
+        lockedSecrets.clear()
+        lockedSecrets.putAll(nextLocked)
+        _decryptionFailed.value = lockedSecrets.isNotEmpty()
+    }
+
+    private companion object {
+        const val TAG = "OnlineSubtitlesStore"
     }
 }

@@ -105,11 +105,15 @@ fun main(argv: Array<String>) {
     // Written before the player opens, as the menu's toggle would have left it.
     value("--volume-boost")?.let { on -> kotlinx.coroutines.runBlocking { store.setVolumeBoost(on == "on") } }
 
+    com.lumiere.app.platform.PlatformSecrets.codec = com.lumiere.app.desktop.DesktopSecretCodec.create(settingsDir)
     // Online subtitles with this build's key, its account kept with the harness's settings.
     com.lumiere.app.online.OnlineSubtitles.current = com.lumiere.app.online.OnlineSubtitles(
         apiKey = com.lumiere.app.desktop.BuildInfo.OPENSUBTITLES_API_KEY,
         msoneKey = com.lumiere.app.desktop.BuildInfo.MSONE_GATEWAY_KEY,
-        store = com.lumiere.app.online.OnlineSubtitlesStore(File(settingsDir, "online-subtitles.properties")),
+        store = com.lumiere.app.online.OnlineSubtitlesStore(
+            File(settingsDir, "online-subtitles.properties"),
+            requireEncrypted = true,
+        ),
         cache = com.lumiere.app.online.SubtitleCache(File(settingsDir, "online-subtitles")),
         appVersion = com.lumiere.app.desktop.BuildInfo.VERSION,
     )

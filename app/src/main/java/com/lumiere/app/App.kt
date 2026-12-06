@@ -218,7 +218,7 @@ class App : Application() {
         OnlineSubtitles.current = OnlineSubtitles(
             apiKey = BuildConfig.OPENSUBTITLES_API_KEY,
             msoneKey = BuildConfig.MSONE_GATEWAY_KEY,
-            store = OnlineSubtitlesStore(java.io.File(filesDir, "online/account.properties")),
+            store = OnlineSubtitlesStore(java.io.File(filesDir, "online/account.properties"), requireEncrypted = true),
             cache = SubtitleCache(java.io.File(cacheDir, "online-subtitles")),
             appVersion = BuildConfig.VERSION_NAME,
             // The picks are small and kept under files, not cache: the system may clear a cache (HX25).
@@ -259,7 +259,7 @@ class App : Application() {
         }
         OnlineMetadata.current = OnlineMetadata(
             buildKey = BuildConfig.TMDB_API_KEY,
-            store = MetadataStore(java.io.File(filesDir, "online/metadata.properties")),
+            store = MetadataStore(java.io.File(filesDir, "online/metadata.properties"), requireEncrypted = true),
             cache = MetadataCache(java.io.File(cacheDir, "online-metadata")),
             appVersion = BuildConfig.VERSION_NAME,
             omdbKey = BuildConfig.OMDB_API_KEY,

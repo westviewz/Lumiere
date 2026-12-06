@@ -8,6 +8,12 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.io.IOException
+import java.io.InputStream
+import java.net.HttpURLConnection
+import java.net.URI
+import java.security.MessageDigest
 
 /**
  * The feed, its GitHub fallback, the version order and the asset each target installs from.
@@ -341,17 +347,162 @@ class UpdateFeedTest {
     @Test
     fun `openHttps refuses cleartext http URLs`() {
         try {
-            UpdateFeed.openHttps("http://example.com/Lumiere.apk")
+            UpdateFeed.openHttps("http://github.com/Lumiere.apk")
             fail("expected non-HTTPS URL refusal")
-        } catch (e: java.io.IOException) {
+        } catch (e: IOException) {
             assertTrue(e.message.orEmpty().contains("non-HTTPS"))
         }
     }
 
     @Test
-    fun `requireSafeFilePart rejects traversal and control characters`() {
+    fun `openHttps enforces hostname allowlist, rejects ip literals and userinfo, limits redirects, and strips cross-origin headers`() {
+        for (bad in listOf(
+            "https://evil.example/Lumiere.apk",
+            "https://evil-github.com/Lumiere.apk",
+            "https://github.com.evil.com/Lumiere.apk",
+            "https://127.0.0.1/Lumiere.apk",
+            "https://[::1]/Lumiere.apk",
+            "https://2130706433/Lumiere.apk",
+            "https://github.com@evil.com/Lumiere.apk",
+            "https://user:pass@github.com/Lumiere.apk",
+        )) {
+            try {
+                UpdateFeed.openHttps(bad)
+                fail("expected host rejection for '$bad'")
+            } catch (_: IOException) {
+            }
+        }
+
+        // Redirect downgrade to HTTP and redirect to untrusted host must be rejected.
+        for (redirectTarget in listOf(
+            "http://github.com/downgrade.apk",
+            "https://attacker.example/evil.apk",
+            "https://10.0.0.1/ssrf.apk",
+        )) {
+            try {
+                UpdateFeed.openHttps(
+                    url = "https://github.com/westviewz/tm-player/releases/download/v1.0.0/app.apk",
+                    connectionFactory = { uri ->
+                        FakeHttpConnection(uri, code = 302, headers = mapOf("Location" to redirectTarget))
+                    },
+                )
+                fail("expected redirect rejection for '$redirectTarget'")
+            } catch (_: IOException) {
+            }
+        }
+
+        // Redirect chain within MAX_REDIRECTS succeeds and drops sensitive headers cross-origin.
+        val seenRequests = mutableListOf<Pair<URI, Map<String, String>>>()
+        val conn = UpdateFeed.openHttps(
+            url = "https://github.com/releases/download/v1/app.apk",
+            headers = mapOf("User-Agent" to "Lumiere", "Authorization" to "Bearer secret", "Cookie" to "sid=1"),
+            connectionFactory = { uri ->
+                val hop = seenRequests.size
+                val connection = if (hop == 0) {
+                    FakeHttpConnection(uri, 302, mapOf("Location" to "https://objects.githubusercontent.com/cdn/app.apk"))
+                } else {
+                    FakeHttpConnection(uri, 200)
+                }
+                seenRequests += uri to connection.sentHeaders
+                connection
+            },
+        )
+        assertEquals(200, conn.responseCode)
+        assertEquals("Lumiere", seenRequests[0].second["User-Agent"])
+        assertEquals("Bearer secret", seenRequests[0].second["Authorization"])
+        assertEquals("Lumiere", seenRequests[1].second["User-Agent"])
+        assertNull(seenRequests[1].second["Authorization"])
+        assertNull(seenRequests[1].second["Cookie"])
+
+        // Exceeding MAX_REDIRECTS fails.
+        try {
+            var count = 0
+            UpdateFeed.openHttps(
+                url = "https://github.com/releases/a",
+                connectionFactory = { uri ->
+                    count++
+                    FakeHttpConnection(uri, 302, mapOf("Location" to "https://github.com/releases/hop$count"))
+                },
+            )
+            fail("expected Too many redirects")
+        } catch (e: IOException) {
+            assertTrue(e.message.orEmpty().contains("Too many redirects"))
+        }
+    }
+
+    @Test
+    fun `android update download fails closed on missing, malformed, conflicting, or mismatched checksums`() = runBlocking {
+        Updates.configure(installedVersion = "1.0.0", abis = listOf("arm64-v8a"))
+        val dir = kotlin.io.path.createTempDirectory("updates-sec").toFile()
+        try {
+            val payload = "apk-payload".toByteArray()
+            val goodSha = MessageDigest.getInstance("SHA-256").digest(payload).joinToString("") { "%02x".format(it) }
+            val apkUrl = "https://github.com/westviewz/tm-player/releases/download/v2.0.0/TMPlayer-2.0.0-arm64-v8a.apk"
+            val sumsUrl = "https://github.com/westviewz/tm-player/releases/download/v2.0.0/SHA256SUMS.txt"
+
+            // 1. Neither digest nor checksumsUrl -> fails closed, no file left.
+            val noChecksum = Release(
+                version = "2.0.0",
+                pageUrl = "https://github.com/westviewz/tm-player/releases/tag/v2.0.0",
+                assets = mapOf("android-arm64-v8a" to ReleaseAsset(apkUrl, sha256 = null)),
+                checksumsUrl = null,
+            )
+            assertNull(Updates.downloadWithOpener(noChecksum, dir) { _, _ -> throw AssertionError("should not connect without checksum") })
+            assertTrue(dir.listFiles().isNullOrEmpty())
+
+            // 2. Checksum file returns 404 or malformed contents -> fails closed, APK never saved.
+            val withSumsUrl = noChecksum.copy(checksumsUrl = sumsUrl)
+            assertNull(
+                Updates.downloadWithOpener(withSumsUrl, dir) { u, _ ->
+                    FakeHttpConnection(URI(u), 404)
+                },
+            )
+            assertNull(
+                Updates.downloadWithOpener(withSumsUrl, dir) { u, _ ->
+                    FakeHttpConnection(URI(u), 200, body = "not-valid-hex\tTMPlayer-2.0.0-arm64-v8a.apk".toByteArray())
+                },
+            )
+            // Conflicting hashes for same asset -> rejected.
+            assertNull(
+                Updates.downloadWithOpener(withSumsUrl, dir) { u, _ ->
+                    val other = "b".repeat(64)
+                    FakeHttpConnection(URI(u), 200, body = "$goodSha  TMPlayer-2.0.0-arm64-v8a.apk\n$other  TMPlayer-2.0.0-arm64-v8a.apk".toByteArray())
+                },
+            )
+            assertTrue(dir.listFiles().isNullOrEmpty())
+
+            // 3. Mismatched SHA-256 deletes unverified APK.
+            val badShaRelease = noChecksum.copy(
+                assets = mapOf("android-arm64-v8a" to ReleaseAsset(apkUrl, sha256 = "f".repeat(64))),
+            )
+            assertNull(
+                Updates.downloadWithOpener(badShaRelease, dir) { u, _ ->
+                    FakeHttpConnection(URI(u), 200, body = payload)
+                },
+            )
+            assertTrue(dir.listFiles().isNullOrEmpty())
+
+            // 4. Valid SHA256SUMS succeeds and preserves verified APK.
+            val downloaded = Updates.downloadWithOpener(withSumsUrl, dir) { u, _ ->
+                if (u == sumsUrl) {
+                    FakeHttpConnection(URI(u), 200, body = "$goodSha  TMPlayer-2.0.0-arm64-v8a.apk\n".toByteArray())
+                } else {
+                    FakeHttpConnection(URI(u), 200, body = payload)
+                }
+            }
+            assertTrue(downloaded != null && downloaded.isFile)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `requireSafeFilePart rejects traversal, reserved windows names, control chars, and asset queries`() {
         assertEquals("1.4.0", UpdateFeed.requireSafeFilePart("1.4.0", "version"))
-        for (bad in listOf("", ".", "..", "../evil", "1.0/evil", "1.0\\evil", ".hidden", "1.0\u0000x")) {
+        assertEquals("Lumiere.apk", ReleaseAsset("https://github.com/x/Lumiere.apk?dl=1#frag").name)
+        assertFalse(UpdateFeed.isValidSha256("z".repeat(64)))
+        assertTrue(UpdateFeed.isValidSha256("aB09".repeat(16)))
+        for (bad in listOf("", ".", "..", "../evil", "1.0/evil", "1.0\\evil", ".hidden", "1.0\u0000x", "NUL", "con.apk", "file:stream", "file?x=1", "1.0.")) {
             try {
                 UpdateFeed.requireSafeFilePart(bad, "version")
                 fail("expected unsafe version rejection for '$bad'")
@@ -359,4 +510,24 @@ class UpdateFeedTest {
             }
         }
     }
+}
+
+private class FakeHttpConnection(
+    uri: URI,
+    private val code: Int,
+    private val headers: Map<String, String> = emptyMap(),
+    private val body: ByteArray = ByteArray(0),
+) : HttpURLConnection(uri.toURL()) {
+    val sentHeaders = mutableMapOf<String, String>()
+
+    override fun setRequestProperty(key: String?, value: String?) {
+        if (key != null && value != null) sentHeaders[key] = value
+    }
+
+    override fun getResponseCode(): Int = code
+    override fun getHeaderField(name: String?): String? = headers[name]
+    override fun getInputStream(): InputStream = ByteArrayInputStream(body)
+    override fun connect() = Unit
+    override fun disconnect() = Unit
+    override fun usingProxy(): Boolean = false
 }
