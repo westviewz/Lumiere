@@ -59,7 +59,7 @@ class OnlineMetadata(
     /** The build's anime-skip.com client id; blank (the default until the user registers one) asks that site nothing. */
     animeSkipClientId: String = SkipSources.ANIME_SKIP_CLIENT_ID,
 ) {
-    private val userAgent = "Lumiere/$appVersion (+https://github.com/westviewz/tm-player)"
+    private val userAgent = "Lumiere/$appVersion (+https://github.com/westviewz/Lumiere)"
     private val tmdb = TmdbApi(http, RateLimiter(TmdbApi.GAP_MS, now, sleep), userAgent)
     private val tvmaze = TvMazeApi(http, RateLimiter(TvMazeApi.GAP_MS, now, sleep), userAgent)
     private val anilist = AniListApi(http, RateLimiter(AniListApi.GAP_MS, now, sleep), userAgent)

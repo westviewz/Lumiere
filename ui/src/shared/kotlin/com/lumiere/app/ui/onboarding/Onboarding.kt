@@ -10,7 +10,7 @@ import com.lumiere.app.i18n.Translator
 object Onboarding {
 
     /** Where "Help translate" points, from Settings' language picker. */
-    const val TRANSLATE_URL = "https://github.com/westviewz/tm-player"
+    const val TRANSLATE_URL = "https://github.com/westviewz/Lumiere"
 
     /**
      * The language picker's choices: the system's own first (tag ""), then each language by its own

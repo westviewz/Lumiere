@@ -363,7 +363,7 @@ class SelfUpdate(
         internal const val FAILED_MARKER = "update-failed.txt"
 
         /** Where a failed Windows update sends the viewer (the script opens it too, when no app is left). */
-        const val DOWNLOAD_PAGE = "https://github.com/westviewz/tm-player/releases"
+        const val DOWNLOAD_PAGE = "https://github.com/westviewz/Lumiere/releases"
 
         /**
          * The folder beside the MSI install folder (`%LOCALAPPDATA%\TMPlayer App-update` next

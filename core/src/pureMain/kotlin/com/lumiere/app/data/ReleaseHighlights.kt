@@ -23,7 +23,7 @@ object ReleaseHighlights {
     const val VERSION = "1.4.0"
 
     /** Where "Full changelog" and the Settings "Changelog" row go. */
-    const val CHANGELOG = "https://github.com/westviewz/tm-player/releases"
+    const val CHANGELOG = "https://github.com/westviewz/Lumiere/releases"
 
     /** The forms a line can be for: the apps' [DeviceForm]s, and the web app. */
     enum class Form {

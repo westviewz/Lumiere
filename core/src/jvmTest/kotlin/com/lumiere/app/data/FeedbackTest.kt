@@ -21,7 +21,7 @@ class FeedbackTest {
     @Test
     fun `the issue url fills the bug template's fields`() {
         val url = Feedback.issueUrl(phone)
-        assertTrue(url.startsWith("https://github.com/westviewz/tm-player/issues/new?"))
+        assertTrue(url.startsWith("https://github.com/westviewz/Lumiere/issues/new?"))
         val q = query(url)
         assertEquals("bug_report.yml", q["template"])
         assertEquals("Android phone or tablet", q["platform"])

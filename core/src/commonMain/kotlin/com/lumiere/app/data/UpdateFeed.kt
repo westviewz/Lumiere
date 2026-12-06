@@ -63,7 +63,7 @@ data class Release(
  */
 object UpdateFeed {
 
-    private const val REPO = "westviewz/tm-player"
+    private const val REPO = "westviewz/Lumiere"
     private const val GITHUB_LATEST = "https://api.github.com/repos/$REPO/releases/latest"
     const val FEED_URL = GITHUB_LATEST
 

@@ -28,7 +28,7 @@ $ProductVersion = '@@PRODUCT_VERSION@@'
 $UpgradeCode = '@@UPGRADE_CODE@@'
 $RegistryKey = '@@REGISTRY_KEY@@'
 $Marker = Join-Path $Root '@@MARKER@@'
-$DownloadPage = 'https://github.com/westviewz/tm-player/releases'
+$DownloadPage = 'https://github.com/westviewz/Lumiere/releases'
 $Kept = Join-Path $Root 'kept'
 
 Set-Location -LiteralPath $Root

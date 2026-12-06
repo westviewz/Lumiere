@@ -2,6 +2,10 @@
 
 All notable changes to Lumiere are documented in this file.
 
+## [1.4.3] - 2026-12-07
+
+Updated all in-app update feed, download, changelog, support, and repository URLs to point directly to `westviewz/Lumiere`.
+
 ## [1.4.2] - 2026-12-07
 
 Security remediation release addressing all findings from Security Regression Audit Round 2.

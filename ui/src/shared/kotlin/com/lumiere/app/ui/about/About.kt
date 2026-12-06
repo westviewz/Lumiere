@@ -21,7 +21,7 @@ object About {
 
     val WARRANTY: String get() = L.aboutWarranty
 
-    const val SOURCE = "https://github.com/westviewz/tm-player"
+    const val SOURCE = "https://github.com/westviewz/Lumiere"
     const val NOTICES_ONLINE = "$SOURCE/blob/main/THIRD_PARTY_NOTICES.md"
     const val PRIVACY = ""
     const val LEGAL = ""

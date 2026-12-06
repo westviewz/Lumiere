@@ -36,7 +36,7 @@ Lumiere connects directly to your Telegram account through TDLib (`com.lumiere.a
 
 ## Download & Releases
 
-Release builds are published on [GitHub Releases](https://github.com/westviewz/tm-player/releases):
+Release builds are published on [GitHub Releases](https://github.com/westviewz/Lumiere/releases):
 
 - **Android / Android TV:** `Lumiere-<version>-universal.apk`
 
