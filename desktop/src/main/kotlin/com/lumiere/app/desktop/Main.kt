@@ -129,6 +129,7 @@ fun main(args: Array<String>) {
         // [DesktopCrashReports.watch] above already writes down anything uncaught.
         // The profile list (HX88) first: TDLib and every store open the open profile's folders and keys.
         com.lumiere.app.data.Accounts.open(java.io.File(DesktopPaths.dataDir, "accounts"))
+        com.lumiere.app.platform.PlatformSecrets.codec = DesktopSecretCodec.create(DesktopPaths.dataDir)
         Td.start(DesktopPaths, desktopDeviceInfo(), desktopCredentials())
         DesktopPaths.unusableRoot?.let {
             com.lumiere.app.platform.Logger.w("Main", "storage location ${it.path} cannot be used now; this run uses the default folders")

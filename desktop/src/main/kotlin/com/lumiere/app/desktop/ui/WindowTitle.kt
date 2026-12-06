@@ -1,12 +1,12 @@
 package com.lumiere.app.desktop.ui
 
 /**
- * The window's title (WP-51): "Page - TMPlayer" on a page, the video's name on its player, and
- * only "TMPlayer" while a PIN profile is hidden (locked, or no window on screen), since the title
+ * The window's title (WP-51): "Page - Lumiere" on a page, the video's name on its player, and
+ * only "Lumiere" while a PIN profile is hidden (locked, or no window on screen), since the title
  * shows in the taskbar, in Alt+Tab and in screen sharing. A chat's name is never in it.
  */
 internal object WindowTitle {
-    const val APP = "TMPlayer"
+    const val APP = "Lumiere"
     private const val SEPARATOR = " - "
 
     /**

@@ -120,15 +120,15 @@ class ShellKeysDesktopTest {
 
     @Test
     fun `the title is the page or the video, and only the name while a profile is hidden`() {
-        assertEquals("Home - TMPlayer", WindowTitle.of(hidden = false, page = "Home", video = null))
-        assertEquals("Night Train - TMPlayer", WindowTitle.of(hidden = false, page = "Home", video = "Night Train"))
-        assertEquals("TMPlayer", WindowTitle.of(hidden = true, page = "Home", video = "Night Train"))
+        assertEquals("Home - Lumiere", WindowTitle.of(hidden = false, page = "Home", video = null))
+        assertEquals("Night Train - Lumiere", WindowTitle.of(hidden = false, page = "Home", video = "Night Train"))
+        assertEquals("Lumiere", WindowTitle.of(hidden = true, page = "Home", video = "Night Train"))
         // A video of a profile no longer open (SEC2-08): not named.
         val a = com.lumiere.app.data.AccountStamp(1L, null)
         val b = com.lumiere.app.data.AccountStamp(2L, "pb")
-        assertEquals("Night Train - TMPlayer", WindowTitle.of(false, "Home", "Night Train", videoOwner = a, current = a))
-        assertEquals("TMPlayer", WindowTitle.of(false, "Home", "Night Train", videoOwner = a, current = b))
-        assertEquals("TMPlayer", WindowTitle.of(hidden = false, page = null, video = " "))
+        assertEquals("Night Train - Lumiere", WindowTitle.of(false, "Home", "Night Train", videoOwner = a, current = a))
+        assertEquals("Lumiere", WindowTitle.of(false, "Home", "Night Train", videoOwner = a, current = b))
+        assertEquals("Lumiere", WindowTitle.of(hidden = false, page = null, video = " "))
     }
 
     @Test

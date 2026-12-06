@@ -8,8 +8,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.net.HttpURLConnection
-import java.net.URI
+import java.io.IOException
 import java.security.MessageDigest
 
 /** Where the update machinery is, for the side bar item, the popup and the Settings rows. */
@@ -227,16 +226,29 @@ object Updates {
                 dir.mkdirs()
                 // One file, overwritten: a half-finished download from last time is worthless.
                 dir.listFiles()?.forEach { it.delete() }
-                val target = File(dir, "Lumiere-${release.version}.apk")
+                val safeVersion = UpdateFeed.requireSafeFilePart(release.version, "version")
+                val target = File(dir, "Lumiere-$safeVersion.apk")
+                require(target.canonicalFile.parentFile == dir.canonicalFile) { "Unsafe update destination" }
 
-                val connection = (URI(asset.url).toURL().openConnection() as HttpURLConnection).apply {
-                    connectTimeout = UpdateFeed.CONNECT_TIMEOUT_MS
-                    readTimeout = UpdateFeed.READ_TIMEOUT_MS
-                    instanceFollowRedirects = true
-                    setRequestProperty("User-Agent", userAgent)
+                val expectedSha = asset.sha256 ?: release.checksumsUrl?.let { sumsUrl ->
+                    val sumsConn = UpdateFeed.openHttps(sumsUrl, mapOf("User-Agent" to userAgent))
+                    try {
+                        if (sumsConn.responseCode in 200..299) {
+                            UpdateFeed.expectedSha256(sumsConn.inputStream.bufferedReader().readText(), asset.name)
+                        } else {
+                            null
+                        }
+                    } finally {
+                        sumsConn.disconnect()
+                    }
                 }
+
+                val connection = UpdateFeed.openHttps(asset.url, mapOf("User-Agent" to userAgent))
                 val digest = MessageDigest.getInstance("SHA-256")
                 try {
+                    if (connection.responseCode !in 200..299) {
+                        throw IOException("HTTP ${connection.responseCode}")
+                    }
                     connection.inputStream.use { input ->
                         // Read from the header rather than contentLengthLong, which Android has
                         // only from 7.0; the app installs on Android 6.
@@ -267,7 +279,7 @@ object Updates {
                     connection.disconnect()
                 }
                 val actual = digest.digest().joinToString("") { "%02x".format(it) }
-                if (asset.sha256 != null && !actual.equals(asset.sha256, ignoreCase = true)) {
+                if (expectedSha != null && !actual.equals(expectedSha, ignoreCase = true)) {
                     target.delete()
                     throw UpdateFailure(UpdateWords.DAMAGED)
                 }

@@ -1,4 +1,4 @@
-# Runs TMPlayer.exe --self-test and fails unless it passes. The jpackage launcher is a GUI
+# Runs Lumiere.exe --self-test and fails unless it passes. The jpackage launcher is a GUI
 # program, so the report is read back from the file the self-test writes rather than from stdout.
 param([Parameter(Mandatory = $true)][string]$Exe)
 

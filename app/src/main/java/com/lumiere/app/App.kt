@@ -58,6 +58,7 @@ class App : Application() {
         com.lumiere.app.data.SettingsDefaults.evenVolume = !com.lumiere.app.data.FormFactor.isTv(this)
         // The shared code logs through a facade; on Android it goes to logcat as it always has.
         Logger.sink = AndroidLogSink
+        com.lumiere.app.platform.PlatformSecrets.codec = com.lumiere.app.data.AndroidSecretCodec.create()
         // And into the app's own log file (L4), written off the main thread; the file only starts when a line arrives.
         com.lumiere.app.data.AppLog.install(
             this, AndroidLogSink, BuildConfig.BUILD_TYPE, BuildConfig.VERSION_NAME,

@@ -43,7 +43,7 @@ data class StorageLayout(
  * TDLib starts; moving it while running is [useStorageRoot] followed by `Td.restart(DesktopPaths)`.
  */
 object DesktopPaths : Paths {
-    private const val APP = "TMPlayer"
+    private const val APP = "Lumiere"
     private val dirs = AppDirsFactory.getInstance()
 
     val dataDir: File = File(dirs.getUserDataDir(APP, null, null)).apply { mkdirs() }

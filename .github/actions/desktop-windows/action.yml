@@ -41,7 +41,7 @@ runs:
         mkdir -p dist
         msis=(desktop/build/compose/binaries/main-release/msi/*.msi)
         [ ${#msis[@]} -eq 1 ] || { echo "::error::expected one MSI, found ${msis[*]}"; exit 1; }
-        cp "${msis[0]}" "dist/TMPlayer-$V-windows-x64.msi"
+        cp "${msis[0]}" "dist/Lumiere-$V-windows-x64.msi"
         ls -la dist
 
     - name: Check the bundled C++ runtime
@@ -49,7 +49,7 @@ runs:
       run: |
         # TDLib imports MSVCP140, VCRUNTIME140 and VCRUNTIME140_1; the app loads the JVM's copies
         # (WindowsRuntime in SelfTest.kt), so they must be in the bundled runtime.
-        $bin = "desktop/build/compose/binaries/main-release/app/TMPlayer/runtime/bin"
+        $bin = "desktop/build/compose/binaries/main-release/app/Lumiere/runtime/bin"
         foreach ($dll in 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll') {
           if (-not (Test-Path (Join-Path $bin $dll))) { Write-Error "$dll is missing from $bin" }
         }
@@ -65,12 +65,12 @@ runs:
     - name: Install the MSI and self-test it
       shell: pwsh
       run: |
-        $msi = (Resolve-Path "dist/TMPlayer-${{ inputs.version }}-windows-x64.msi").Path
+        $msi = (Resolve-Path "dist/Lumiere-${{ inputs.version }}-windows-x64.msi").Path
         $log = Join-Path $env:RUNNER_TEMP "install.log"
         $p = Start-Process msiexec.exe -ArgumentList '/i', "`"$msi`"", '/qn', '/l*v', "`"$log`"" -Wait -PassThru
         if ($p.ExitCode -ne 0) { Get-Content $log -Tail 60; exit 1 }
 
-        # Exactly one product may carry TMPlayer's upgrade code afterwards: the new one.
+        # Exactly one product may carry Lumiere's upgrade code afterwards: the new one.
         $installer = New-Object -ComObject WindowsInstaller.Installer
         $products = @()
         foreach ($code in $installer.RelatedProducts('{6F1D3C0E-2B8A-4B7E-9D2C-7A1E5F4C3B21}')) { $products += [string]$code }
@@ -78,15 +78,15 @@ runs:
         Write-Host "Installed under the upgrade code: $($versions -join ', ')"
         # The MSI's ProductVersion is the installer version (docs/RELEASING.md: 1.28.299 for
         # 1.28.2, 1.28.201 for 1.28.2-beta.1), as the build wrote it into BuildInfo.
-        $info = Get-Content -Raw 'desktop/build/generated/buildinfo/com/tmplayer/desktop/BuildInfo.kt'
+        $info = Get-Content -Raw 'desktop/build/generated/buildinfo/com/lumiere/app/desktop/BuildInfo.kt'
         $want = [regex]::Match($info, 'INSTALLER_VERSION = "([^"]+)"').Groups[1].Value
         if (-not $want) { Write-Error "BuildInfo.kt has no INSTALLER_VERSION" }
         if ($products.Count -ne 1 -or $versions[0] -ne $want) {
           Write-Error "Expected exactly version $want installed, found: $($versions -join ', ')"
         }
         $location = $installer.ProductInfo($products[0], 'InstallLocation')
-        $exe = Get-ChildItem -Path $env:LOCALAPPDATA, $env:ProgramFiles -Recurse -Filter TMPlayer.exe -Depth 3 -ErrorAction SilentlyContinue | Select-Object -First 1
+        $exe = Get-ChildItem -Path $env:LOCALAPPDATA, $env:ProgramFiles -Recurse -Filter Lumiere.exe -Depth 3 -ErrorAction SilentlyContinue | Select-Object -First 1
         Write-Host "InstallLocation: $location; launcher: $($exe.FullName)"
-        $lnk = Get-ChildItem -Path "$env:APPDATA\Microsoft\Windows\Start Menu", ([Environment]::GetFolderPath('Desktop')) -Recurse -Filter *.lnk -ErrorAction SilentlyContinue | Where-Object Name -like 'TMPlayer*'
+        $lnk = Get-ChildItem -Path "$env:APPDATA\Microsoft\Windows\Start Menu", ([Environment]::GetFolderPath('Desktop')) -Recurse -Filter *.lnk -ErrorAction SilentlyContinue | Where-Object Name -like 'Lumiere*'
         Write-Host "Shortcuts: $($lnk.FullName -join ', ')"
         & "$env:GITHUB_ACTION_PATH/selftest.ps1" -Exe $exe.FullName

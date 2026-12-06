@@ -181,7 +181,7 @@ class StorageRelocationEdgeTest {
         download(1)
         val failure = runCatching { relocationWith(usable = { false }).move(newRoot) }.exceptionOrNull()
         assertTrue(failure is IOException)
-        assertEquals("TMPlayer cannot write there.", failure!!.message)
+        assertEquals("Lumiere cannot write there.", failure!!.message)
         assertTrue(calls.isEmpty())
         assertEquals("", prefs.now.storageRoot)
         assertEquals("", prefs.now.storageRootPending)

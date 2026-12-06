@@ -2,6 +2,18 @@
 
 All notable changes to Lumiere are documented in this file.
 
+## [1.4.1] - 2026-12-07
+
+Security hardening and Windows desktop / CI cleanup release.
+
+### Security
+- **Android 12+ Backup & Device-Transfer Rules:** Added explicit `data_extraction_rules` and `backup_rules` excluding TDLib databases, DataStore preferences, and local credential files from cloud backups and device-to-device transfers.
+- **At-Rest Secret & Database Protection:** Added per-profile TDLib database key sealing (`TdDatabaseKey`) using `AndroidKeyStore` on Android and Windows DPAPI / owner-only key protection on desktop, automatically migrating legacy unencrypted databases and sealing stored API tokens in `OnlineSubtitlesStore` and `MetadataStore`.
+- **Updater Hardening:** Enforced strict HTTPS-only requests and redirect checks, filename/path sanitization, and `SHA256SUMS` verification fallback across the Android and desktop updaters (`UpdateFeed`, `Updates`, `SelfUpdate`).
+
+### Desktop & CI
+- **Windows Branding Cleanups:** Updated desktop window titles, update/platform strings, Windows packaging workflow, and desktop tests from `TMPlayer` to `Lumiere`.
+
 ## [1.4.0] - 2026-12-06
 
 Initial public release of **Lumiere** (`com.lumiere.app`).

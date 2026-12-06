@@ -1,5 +1,8 @@
 package com.lumiere.app.online
 
+import com.lumiere.app.platform.PlatformSecrets
+import com.lumiere.app.platform.SecretCodec
+import com.lumiere.app.platform.SecretFiles
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -66,7 +69,10 @@ data class OnlineAccount(
 }
 
 /** [OnlineAccount] kept in a small properties file in the app's private storage. */
-class OnlineSubtitlesStore(private val file: File) {
+class OnlineSubtitlesStore(
+    private val file: File,
+    private val codec: SecretCodec = PlatformSecrets.codec,
+) {
 
     private val state = MutableStateFlow(load())
 
@@ -88,9 +94,15 @@ class OnlineSubtitlesStore(private val file: File) {
         fun s(name: String) = p.getProperty(name).orEmpty()
         fun i(name: String, default: Int) = p.getProperty(name)?.toIntOrNull() ?: default
         fun l(name: String) = p.getProperty(name)?.toLongOrNull() ?: 0L
-        return OnlineAccount(
+        val rawToken = s("token")
+        val rawSubdlKey = s("subdl_key")
+        val rawSubmaker = s("submaker_base")
+        val needsMigration = codec !== SecretCodec.Plain && listOf(rawToken, rawSubdlKey, rawSubmaker).any {
+            it.isNotEmpty() && !it.startsWith(SecretCodec.PREFIX)
+        }
+        val account = OnlineAccount(
             username = s("username"),
-            token = s("token"),
+            token = codec.unprotect(rawToken),
             host = s("host").ifBlank { OpenSubtitlesApi.DEFAULT_HOST },
             allowed = i("allowed", 0),
             remaining = i("remaining", -1),
@@ -98,7 +110,7 @@ class OnlineSubtitlesStore(private val file: File) {
             expired = s("expired") == "true",
             includeMachine = s("include_machine") == "true",
             suggest = s("suggest") == "true",
-            subdlKey = s("subdl_key"),
+            subdlKey = codec.unprotect(rawSubdlKey),
             subdlRefused = s("subdl_refused") == "true",
             rejectedKey = s("rejected_key"),
             rejectedAt = l("rejected_at"),
@@ -109,15 +121,17 @@ class OnlineSubtitlesStore(private val file: File) {
             msoneState = MsoneState.of(s("msone_state")),
             msoneMessage = s("msone_message").take(500),
             msoneCheckedAt = l("msone_checked_at"),
-            submakerBase = SubMakerUrl.normalize(s("submaker_base")).orEmpty(),
+            submakerBase = SubMakerUrl.normalize(codec.unprotect(rawSubmaker)).orEmpty(),
             submakerAsked = s("submaker_asked").split('|').map { it.trim() }.filter { it.isNotEmpty() }.take(200).toSet(),
         )
+        if (needsMigration) save(account)
+        return account
     }
 
     private fun save(a: OnlineAccount) {
         val p = Properties()
         p["username"] = a.username
-        p["token"] = a.token
+        p["token"] = codec.protect(a.token)
         p["host"] = a.host
         p["allowed"] = a.allowed.toString()
         p["remaining"] = a.remaining.toString()
@@ -125,7 +139,7 @@ class OnlineSubtitlesStore(private val file: File) {
         p["expired"] = a.expired.toString()
         p["include_machine"] = a.includeMachine.toString()
         p["suggest"] = a.suggest.toString()
-        p["subdl_key"] = a.subdlKey
+        p["subdl_key"] = codec.protect(a.subdlKey)
         p["subdl_refused"] = a.subdlRefused.toString()
         p["rejected_key"] = a.rejectedKey
         p["rejected_at"] = a.rejectedAt.toString()
@@ -135,16 +149,21 @@ class OnlineSubtitlesStore(private val file: File) {
         p["msone_state"] = a.msoneState.name
         p["msone_message"] = a.msoneMessage
         p["msone_checked_at"] = a.msoneCheckedAt.toString()
-        p["submaker_base"] = a.submakerBase
+        p["submaker_base"] = codec.protect(a.submakerBase)
         p["submaker_asked"] = a.submakerAsked.joinToString("|")
         runCatching {
-            file.parentFile?.mkdirs()
+            file.parentFile?.let { parent ->
+                parent.mkdirs()
+                SecretFiles.setOwnerOnlyDir(parent)
+            }
             val temp = File(file.parentFile, file.name + ".tmp")
             temp.outputStream().use { p.store(it, null) }
+            SecretFiles.setOwnerOnly(temp)
             if (!temp.renameTo(file)) {
                 file.delete()
                 temp.renameTo(file)
             }
+            SecretFiles.setOwnerOnly(file)
         }
     }
 }

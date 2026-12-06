@@ -16,7 +16,7 @@ object DesktopUpdates {
     /** Once, before anything reads [Updates.state]. */
     fun configure(os: String = OsInfo.osTag) = Updates.configure(
         installedVersion = BuildInfo.VERSION,
-        userAgent = "TMPlayer-desktop/${BuildInfo.VERSION}",
+        userAgent = "Lumiere-desktop/${BuildInfo.VERSION}",
         // A release made for the phone alone is no news on a computer.
         offers = { UpdateFeed.hasDesktopPackage(it, os) },
     )

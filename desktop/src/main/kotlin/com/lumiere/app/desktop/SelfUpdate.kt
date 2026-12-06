@@ -15,7 +15,6 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
 import java.net.HttpURLConnection
-import java.net.URI
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
@@ -151,7 +150,7 @@ class SelfUpdate(
     private fun run(release: Release) {
         val asset = assetFor(kind)?.let(release.assets::get)
             ?: error(retiredLine(kind, release) ?: L.updateNoAsset(kind.label))
-        val assetName = asset.name
+        val assetName = UpdateFeed.requireSafeFilePart(asset.name, "asset name")
 
         workDir.mkdirs()
         workDir.listFiles()?.forEach { if (it.name != assetName) it.deleteRecursively() }
@@ -160,6 +159,7 @@ class SelfUpdate(
             ?: release.checksumsUrl?.let { expectedSha256(String(httpGet(it).readBytes()), assetName) }
             ?: error(L.updateNoChecksum(assetName))
         val file = File(workDir, assetName)
+        require(file.canonicalFile.parentFile == workDir.canonicalFile) { "Unsafe update path" }
         download(asset.url, file)
 
         _progress.value = UpdateProgress.Verifying
@@ -320,12 +320,16 @@ class SelfUpdate(
     private fun httpGet(url: String) = open(url).inputStream
 
     private fun open(url: String): HttpURLConnection {
-        val connection = URI(url).toURL().openConnection() as HttpURLConnection
-        connection.connectTimeout = 10_000
-        connection.readTimeout = 30_000
-        connection.instanceFollowRedirects = true
-        connection.setRequestProperty("User-Agent", "TMPlayer-desktop/${BuildInfo.VERSION}")
-        if (connection.responseCode !in 200..299) throw IOException("GitHub answered ${connection.responseCode}")
+        val connection = UpdateFeed.openHttps(
+            url,
+            headers = mapOf("User-Agent" to "Lumiere-desktop/${BuildInfo.VERSION}"),
+            connectTimeoutMs = 10_000,
+            readTimeoutMs = 30_000,
+        )
+        if (connection.responseCode !in 200..299) {
+            connection.disconnect()
+            throw IOException("GitHub answered ${connection.responseCode}")
+        }
         return connection
     }
 
@@ -511,14 +515,7 @@ class SelfUpdate(
         }
 
         /** The hash `sha256sum` wrote for [name] ("<hash>  <name>", or "<hash> *<name>" in binary mode). */
-        fun expectedSha256(sums: String, name: String): String? = sums.lineSequence()
-            .map { it.trim() }
-            .mapNotNull { line ->
-                val hash = line.substringBefore(' ')
-                val file = line.substringAfter(' ').trim().removePrefix("*")
-                if (file == name && hash.length == 64) hash else null
-            }
-            .firstOrNull()
+        fun expectedSha256(sums: String, name: String): String? = UpdateFeed.expectedSha256(sums, name)
 
         fun sha256(file: File): String {
             val digest = MessageDigest.getInstance("SHA-256")

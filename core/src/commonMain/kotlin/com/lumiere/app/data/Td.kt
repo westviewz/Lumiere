@@ -6,6 +6,7 @@ import com.lumiere.app.platform.DeviceInfo
 import com.lumiere.app.platform.KeptLog
 import com.lumiere.app.platform.Logger
 import com.lumiere.app.platform.Paths
+import com.lumiere.app.platform.TdDatabaseKey
 import dev.g000sha256.tdl.TdlClient
 import dev.g000sha256.tdl.TdlResult
 import dev.g000sha256.tdl.dto.AuthorizationState
@@ -305,6 +306,9 @@ object Td {
      */
     @Volatile
     private var currentPaths: Paths? = null
+
+    @Volatile
+    private var startedDatabaseDir: File? = null
 
     /**
      * The platform's own folders, as [start] or [restart] had them. [currentPaths] is the open
@@ -1040,34 +1044,47 @@ object Td {
         val onDisk = runCatching { binlog.isFile }.getOrDefault(false)
         databaseAtStart = onDisk
         Logger.i(TAG, if (onDisk) "TDLib's database is on the disk (${binlog.length() / 1024} KB)" else "TDLib's database is not on the disk")
-        val result = td.setTdlibParameters(
-            useTestDc = false,
-            databaseDirectory = paths.databaseDir.absolutePath,
-            filesDirectory = paths.filesDir.absolutePath,
-            databaseEncryptionKey = ByteArray(0),
-            useFileDatabase = true,
-            useChatInfoDatabase = true,
-            useMessageDatabase = true,
-            useSecretChats = false,
-            apiId = credentials.apiId,
-            apiHash = credentials.apiHash,
-            systemLanguageCode = "en",
-            deviceModel = device.model,
-            systemVersion = device.systemVersion,
-            applicationVersion = device.appVersion,
-        )
+        val startKey = TdDatabaseKey.resolveForStart(paths.databaseDir, legacyDbExists = onDisk)
+        var result = sendTdlibParameters(td, paths, startKey.key)
+        if (startKey.usedPending) {
+            if (result is TdlResult.Success) {
+                TdDatabaseKey.confirmPending(paths.databaseDir)
+            } else {
+                TdDatabaseKey.discardPending(paths.databaseDir)
+                result = sendTdlibParameters(td, paths, ByteArray(0))
+            }
+        }
         if (result is TdlResult.Failure) {
             Logger.w(TAG, "TDLib refused its parameters: ${result.message}")
             _auth.value = AuthState.Failed(StartFailures.describeRejected(result.message))
             return
         }
+        startedDatabaseDir = paths.databaseDir
         // Both are answered from TDLib's own database, so they work with no line to Telegram:
         // the network this device is on, and whether a stored proxy is switched on.
         scope.launch { tellNetworkType(td) }
         scope.launch { refreshProxyOn(td) }
     }
 
+    private suspend fun sendTdlibParameters(td: TdlClient, paths: Paths, encryptionKey: ByteArray) = td.setTdlibParameters(
+        useTestDc = false,
+        databaseDirectory = paths.databaseDir.absolutePath,
+        filesDirectory = paths.filesDir.absolutePath,
+        databaseEncryptionKey = encryptionKey,
+        useFileDatabase = true,
+        useChatInfoDatabase = true,
+        useMessageDatabase = true,
+        useSecretChats = false,
+        apiId = credentials.apiId,
+        apiHash = credentials.apiHash,
+        systemLanguageCode = "en",
+        deviceModel = device.model,
+        systemVersion = device.systemVersion,
+        applicationVersion = device.appVersion,
+    )
+
     private suspend fun onReady(td: TdlClient) {
+        startedDatabaseDir?.let { dbDir -> scope.launch { TdDatabaseKey.migrateIfNeeded(dbDir, td) } }
         // Cheap wins on a 1 GB stick: no animated stickers or presence chatter we never render.
         runCatching {
             td.setOption("ignore_inline_thumbnails", OptionValueBoolean(false))

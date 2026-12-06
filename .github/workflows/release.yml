@@ -166,7 +166,7 @@ jobs:
           make_latest: ${{ needs.version.outputs.prerelease == 'true' && 'false' || 'true' }}
           generate_release_notes: true
           body: |
-            Initial release of **Lumiere** (`v${{ needs.version.outputs.name }}`). See [CHANGELOG.md](CHANGELOG.md) for highlights.
+            Release **Lumiere** (`v${{ needs.version.outputs.name }}`). See [CHANGELOG.md](CHANGELOG.md) for highlights.
 
             | Platform | File |
             | --- | --- |

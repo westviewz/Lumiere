@@ -4,6 +4,7 @@ import com.lumiere.app.i18n.L
 import com.lumiere.app.platform.Logger
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URI
 
@@ -303,13 +304,75 @@ object UpdateFeed {
             (if (pre.isEmpty()) emptyList() else pre.split('.'))
     }
 
-    private fun httpGet(url: String, headers: Map<String, String>): Answer {
-        val connection = URI(url).toURL().openConnection() as HttpURLConnection
-        try {
-            connection.connectTimeout = CONNECT_TIMEOUT_MS
-            connection.readTimeout = READ_TIMEOUT_MS
-            connection.instanceFollowRedirects = true
+    /** The hash `sha256sum` wrote for [name] ("<hash>  <name>", or "<hash> *<name>" in binary mode). */
+    fun expectedSha256(sums: String, name: String): String? = sums.lineSequence()
+        .map { it.trim() }
+        .mapNotNull { line ->
+            val hash = line.substringBefore(' ')
+            val file = line.substringAfter(' ').trim().removePrefix("*")
+            if (file == name && hash.length == 64 && hash.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) hash else null
+        }
+        .firstOrNull()
+
+    /**
+     * Validates a single file-name component derived from release metadata (`version`, `asset.name`)
+     * so malformed feed responses cannot traverse outside the download folder.
+     */
+    fun requireSafeFilePart(raw: String, label: String = "name"): String {
+        val clean = raw.trim()
+        require(
+            clean.isNotEmpty() &&
+                !clean.startsWith(".") &&
+                ".." !in clean &&
+                '/' !in clean &&
+                '\\' !in clean &&
+                clean.none { it.isISOControl() },
+        ) { "Unsafe update $label: $raw" }
+        return clean
+    }
+
+    /**
+     * Opens an HTTPS connection without automatic redirects, following at most [MAX_REDIRECTS]
+     * redirects and refusing any non-HTTPS URL or HTTP downgrade.
+     */
+    fun openHttps(
+        url: String,
+        headers: Map<String, String> = emptyMap(),
+        connectTimeoutMs: Int = CONNECT_TIMEOUT_MS,
+        readTimeoutMs: Int = READ_TIMEOUT_MS,
+    ): HttpURLConnection {
+        var address = URI(url)
+        for (hop in 0..MAX_REDIRECTS) {
+            if (!address.scheme.equals("https", ignoreCase = true)) {
+                throw IOException("Refused non-HTTPS update URL: ${address.scheme}")
+            }
+            val connection = address.toURL().openConnection() as HttpURLConnection
+            connection.connectTimeout = connectTimeoutMs
+            connection.readTimeout = readTimeoutMs
+            connection.instanceFollowRedirects = false
             headers.forEach(connection::setRequestProperty)
+            val code = try {
+                connection.responseCode
+            } catch (e: Throwable) {
+                connection.disconnect()
+                throw e
+            }
+            if (code in 300..399) {
+                val location = connection.getHeaderField("Location")
+                connection.disconnect()
+                val next = location?.let { runCatching { address.resolve(it) }.getOrNull() }
+                    ?: throw IOException("Bad redirect from ${address.host}")
+                address = next
+                continue
+            }
+            return connection
+        }
+        throw IOException("Too many redirects for $url")
+    }
+
+    private fun httpGet(url: String, headers: Map<String, String>): Answer {
+        val connection = openHttps(url, headers, CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS)
+        try {
             // The status before the stream, or a 403 arrives as an empty IOException.
             val code = connection.responseCode
             if (code !in 200..299) {
@@ -323,6 +386,7 @@ object UpdateFeed {
     }
 
     private const val TAG = "UpdateFeed"
+    private const val MAX_REDIRECTS = 5
     internal const val CONNECT_TIMEOUT_MS = 8_000
     internal const val READ_TIMEOUT_MS = 20_000
 }

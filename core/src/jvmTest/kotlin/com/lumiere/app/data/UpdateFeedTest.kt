@@ -337,4 +337,26 @@ class UpdateFeedTest {
         val body = "- First change\n- Second: with detail\n\n\n| Platform | File |\n| --- | --- |\n- not this\n"
         assertEquals(listOf("First change", "Second: with detail"), UpdateFeed.leadingList(body))
     }
+
+    @Test
+    fun `openHttps refuses cleartext http URLs`() {
+        try {
+            UpdateFeed.openHttps("http://example.com/Lumiere.apk")
+            fail("expected non-HTTPS URL refusal")
+        } catch (e: java.io.IOException) {
+            assertTrue(e.message.orEmpty().contains("non-HTTPS"))
+        }
+    }
+
+    @Test
+    fun `requireSafeFilePart rejects traversal and control characters`() {
+        assertEquals("1.4.0", UpdateFeed.requireSafeFilePart("1.4.0", "version"))
+        for (bad in listOf("", ".", "..", "../evil", "1.0/evil", "1.0\\evil", ".hidden", "1.0\u0000x")) {
+            try {
+                UpdateFeed.requireSafeFilePart(bad, "version")
+                fail("expected unsafe version rejection for '$bad'")
+            } catch (_: IllegalArgumentException) {
+            }
+        }
+    }
 }
