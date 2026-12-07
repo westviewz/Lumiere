@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds the Android FFmpeg extension from source: nextlib-media3ext 1.11.1-0.16.0 (by Anil
-# Beesetti, GPL-3.0) at its release commit, with TMPlayer's patch, into
+# Beesetti, GPL-3.0) at its release commit, with Lumiere's patch (inherited from TMPlayer), into
 # build/media3ext/nextlib-media3ext-1.11.1-0.16.0-tm4.aar. app/build.gradle.kts uses that AAR when
 # it is there, and the Maven Central one (without the decoders and the light mode below) when it
 # is not. "tm4" is the patch's revision: tm1 had the decoders alone, tm2 added the light mode, tm3
@@ -39,15 +39,15 @@
 #     program streams, SMJPEG, Vivo) and no protocol at all, where nextlib enabled every demuxer and
 #     twelve network protocols. media3ext/src/main/cpp/ffdemux.h reads a container over two
 #     callbacks (read, seek) that the app answers from Media3's ExtractorInput, and ffdemux.cpp is
-#     its JNI side for the app's com.tmplayer.player.demux.FfmpegDemuxNative.
+#     its JNI side for the app's com.lumiere.app.player.demux.FfmpegDemuxNative.
 #     scripts/media3ext/bench/run-demux-tests.sh tests it on the host.
-#     Also in tm4 (nothing was released as tm4 yet): the decoders g723_1 and siren (both LGPL;
+#     Also in tm4: the decoders g723_1 and siren (both LGPL;
 #     Vivo's sound), and open() copies the sequence header of an MPEG-1 or MPEG-2 video stream that
 #     has no extra data out of its first packet into the extra data, so a decoder started after a
 #     seek has it.
 #   - setup.sh takes JOBS from the environment, so a small machine can build with JOBS=2.
 #   - A light video mode (HX2c) for pictures the device cannot decode in software in real time,
-#     chosen per format by the app through FfmpegLibrary.setLightVideoPolicy (TMPlayer passes
+#     chosen per format by the app through FfmpegLibrary.setLightVideoPolicy (Lumiere passes
 #     DecodeJudge's verdict; without a policy nothing changes): AV1 runs with dav1d's frame
 #     threads (frame delay 2, `adb shell setprop debug.tmplayer.av1_frame_delay N` to try
 #     another) instead of AV_CODEC_FLAG_LOW_DELAY, film grain is exported instead of applied,
@@ -129,13 +129,15 @@ rm -rf "$tree"
 mkdir -p "$tree"
 tar -xzf "$tarball" -C "$tree" --strip-components=1
 [ -d "$keep" ] && mv "$keep" "$tree/ffmpeg/sources"
-# patch(1) where there is one; git apply otherwise, kept from mistaking this repository for the
-# tree being patched.
+# Strip any CR characters if checked out on Windows before patching LF tarball sources.
+norm_patch="$out/patch.normalized"
+sed 's/\r$//' "$patch_file" > "$norm_patch"
 if command -v patch >/dev/null; then
-  patch -d "$tree" -p1 --forward --silent < "$patch_file"
+  patch -d "$tree" -p1 --forward --silent < "$norm_patch"
 else
-  (cd "$tree" && GIT_CEILING_DIRECTORIES="$out" git apply -p1 "$patch_file")
+  (cd "$tree" && GIT_CEILING_DIRECTORIES="$out" git apply -p1 "$norm_patch")
 fi
+rm -f "$norm_patch"
 grep -q 'wmapro wmalossless' "$tree/ffmpeg/setup.sh" || { echo "the patch did not apply" >&2; exit 1; }
 [ -f "$tree/media3ext/src/main/cpp/ffcodecparams.h" ] || { echo "the patch did not apply" >&2; exit 1; }
 [ -f "$tree/media3ext/src/main/cpp/fflight.h" ] || { echo "the patch did not apply" >&2; exit 1; }

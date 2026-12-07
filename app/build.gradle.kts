@@ -91,8 +91,8 @@ fun releaseVersionCode(name: String): Int {
 }
 
 // The FFmpeg extension. scripts/build-media3ext.sh builds nextlib-media3ext from its pinned
-// source with TMPlayer's extra decoders (MPEG-4 Part 2, DivX 3, VC-1, Motion JPEG, and in tm3 the old
-// and exotic video, extra audio, PCM and ADPCM ones listed in docs/BUILDING.md), the light video
+// source with Lumiere's extra decoders (inherited from TMPlayer: MPEG-4 Part 2, DivX 3, VC-1, Motion JPEG, and in tm3 the old
+// and exotic video, extra audio, PCM and ADPCM ones), the light video
 // mode for weak devices (HX2c) and, in tm4, the container reader of FfmpegExtractor into this
 // AAR; without it the build takes the same nextlib from Maven Central, which lacks all of them
 // and says so. A release (and F-Droid's recipe)
@@ -427,7 +427,7 @@ dependencies {
     implementation(libs.androidx.lifecycle.runtime.compose)
     implementation(libs.kotlinx.coroutines.android)
 
-    // Telegram: prebuilt TDLib 1.8.61 with a typed coroutine API and native libs for every ABI
+    // Telegram: prebuilt TDLib 1.8.67 with a typed coroutine API and native libs for every ABI
     implementation(libs.tdl.coroutines)
     implementation(libs.zxing.core)
 

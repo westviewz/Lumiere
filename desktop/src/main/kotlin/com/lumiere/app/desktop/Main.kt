@@ -89,7 +89,7 @@ fun main(args: Array<String>) {
     val handedOver: (List<String>) -> Unit = { forwarded ->
         java.awt.EventQueue.invokeLater {
             raise()
-            // A media PC's autostart that finds TMPlayer already open: its layout, in this window.
+            // A media PC's autostart that finds Lumiere already open: its layout, in this window.
             com.lumiere.app.desktop.ui.LaunchOptions.parse(forwarded).layout?.let { com.lumiere.app.desktop.ui.BigScreen.override = it }
             // The launcher's actions (Continue watching, Downloads, Search) open their page in this window.
             com.lumiere.app.desktop.ui.LaunchOptions.parse(forwarded).go?.let { com.lumiere.app.desktop.ui.LaunchGo.pending.value = it }

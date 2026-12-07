@@ -8,6 +8,11 @@ on:
       version:
         description: "Release version without v prefix (e.g. 1.0.0)"
         required: true
+      test_build:
+        description: "Non-release test build (permits temporary key if KEYSTORE_BASE64 omitted; never publishes a release)"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -51,23 +56,64 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v6
 
+      - name: Restore NextLib (-tm4) AAR cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            build/media3ext/*.aar
+            build/media3ext/stamp
+          key: media3ext-${{ hashFiles('scripts/build-media3ext.sh', 'scripts/media3ext/*.patch', 'gradle/libs.versions.toml') }}
+
+      - name: Build patched NextLib (-tm4) AAR
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q nasm meson ninja-build pkg-config binutils
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;25.2.9519653" "cmake;3.22.1" > /dev/null
+          chmod +x gradlew scripts/build-media3ext.sh
+          JOBS=4 scripts/build-media3ext.sh
+
+      - name: Verify patched NextLib (-tm4) AAR & JNI symbols
+        run: |
+          NEXTLIB_VERSION="$(sed -n 's/^nextlib = "\(.*\)"$/\1/p' gradle/libs.versions.toml | tr -d '\r')"
+          AAR="build/media3ext/nextlib-media3ext-${NEXTLIB_VERSION}-tm4.aar"
+          if [ ! -s "$AAR" ]; then
+            echo "::error::Expected patched AAR $AAR was not built."
+            exit 1
+          fi
+          TMP="$(mktemp -d)"
+          unzip -qq -j "$AAR" "jni/arm64-v8a/libmedia3ext.so" -d "$TMP"
+          nm -D --defined-only "$TMP/libmedia3ext.so" | grep -q "Java_com_lumiere_app_player_demux_FfmpegDemuxNative_nativeApiVersion" || {
+            echo "::error::Patched libmedia3ext.so is missing FfmpegDemuxNative JNI exports."
+            exit 1
+          }
+          rm -rf "$TMP"
+          echo "Verified patched $AAR JNI exports."
+
       - name: Configure signing key
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          TEST_BUILD: ${{ github.event_name == 'workflow_dispatch' && inputs.test_build || false }}
         run: |
           if [ -n "$KEYSTORE_BASE64" ]; then
+            if [ -z "$KEYSTORE_PASSWORD" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASSWORD" ]; then
+              echo "::error::KEYSTORE_BASE64 is set but KEYSTORE_PASSWORD, KEY_ALIAS, or KEY_PASSWORD is missing."
+              exit 1
+            fi
             echo "$KEYSTORE_BASE64" | base64 -d > release.keystore
             printf 'storeFile=release.keystore\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' \
               "$KEYSTORE_PASSWORD" "$KEY_ALIAS" "$KEY_PASSWORD" > keystore.properties
+          elif [ "$TEST_BUILD" = "true" ]; then
+            echo "::warning::Non-release test_build requested with no KEYSTORE_BASE64; generating an ephemeral test keystore."
+            keytool -genkeypair -v -keystore release.keystore -alias lumiere-test \
+              -keyalg RSA -keysize 2048 -validity 365 \
+              -storepass lumiere-test -keypass lumiere-test -dname "CN=Lumiere Test,O=Lumiere"
+            printf 'storeFile=release.keystore\nstorePassword=lumiere-test\nkeyAlias=lumiere-test\nkeyPassword=lumiere-test\n' > keystore.properties
           else
-            echo "::warning::KEYSTORE_BASE64 is not set. Generating a temporary keystore for this APK."
-            keytool -genkeypair -v -keystore release.keystore -alias tmplayer \
-              -keyalg RSA -keysize 2048 -validity 10000 \
-              -storepass tmplayer -keypass tmplayer -dname "CN=TMPlayer,O=TMPlayer"
-            printf 'storeFile=release.keystore\nstorePassword=tmplayer\nkeyAlias=tmplayer\nkeyPassword=tmplayer\n' > keystore.properties
+            echo "::error::Production signing secret KEYSTORE_BASE64 is required for releases. Refusing to sign a release with an ephemeral key."
+            exit 1
           fi
 
       - name: Write credentials
@@ -87,14 +133,17 @@ jobs:
           printf 'TG_API_ID=%s\nTG_API_HASH=%s\nSENTRY_DSN=%s\nOPENSUBTITLES_API_KEY=%s\nMSONE_GATEWAY_KEY=%s\nTMDB_API_KEY=%s\nOMDB_API_KEY=%s\nLOG_UPLOAD_URL=%s\n' \
             "${TG_API_ID:-0}" "$TG_API_HASH" "$SENTRY_DSN" "$OPENSUBTITLES_API_KEY" "$MSONE_GATEWAY_KEY" "$TMDB_API_KEY" "$OMDB_API_KEY" "$LOG_UPLOAD_URL" > local.properties
 
-      - name: Build Android release APK
+      - name: Build Android release APK (requiring -tm4 AAR)
         run: |
           chmod +x gradlew scripts/check-16kb.sh
           ./gradlew :app:assembleRelease \
+            -PtmRequireMedia3ext=true \
             -PtmVersionName=${{ needs.version.outputs.name }} \
             -PtmVersionCode=${{ needs.version.outputs.code }}
 
-      - name: Package release APK
+      - name: Package & verify release APK
+        env:
+          TEST_BUILD: ${{ github.event_name == 'workflow_dispatch' && inputs.test_build || false }}
         run: |
           mkdir -p dist
           VERSION="${{ needs.version.outputs.name }}"
@@ -103,7 +152,18 @@ jobs:
             echo "::error::$SRC was not built."
             exit 1
           fi
-          cp "$SRC" "dist/Lumiere-$VERSION-universal.apk"
+          TMP="$(mktemp -d)"
+          unzip -qq -j "$SRC" "lib/arm64-v8a/libmedia3ext.so" -d "$TMP"
+          nm -D --defined-only "$TMP/libmedia3ext.so" | grep -q "Java_com_lumiere_app_player_demux_FfmpegDemuxNative_nativeApiVersion" || {
+            echo "::error::Packaged APK libmedia3ext.so does not carry Lumiere -tm4 FfmpegDemuxNative symbols."
+            exit 1
+          }
+          rm -rf "$TMP"
+          if [ "$TEST_BUILD" = "true" ]; then
+            cp "$SRC" "dist/Lumiere-$VERSION-test-universal.apk"
+          else
+            cp "$SRC" "dist/Lumiere-$VERSION-universal.apk"
+          fi
           ls -la dist
 
       - name: Check 16 KB page alignment
@@ -121,9 +181,46 @@ jobs:
           retention-days: 3
           if-no-files-found: error
 
+  sources:
+    name: Corresponding Source Archives
+    needs: version
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build and verify Corresponding Source archives
+        run: |
+          chmod +x scripts/build-nextlib-source.sh scripts/build-tdlib-openssl-source.sh
+          mkdir -p dist
+          scripts/build-nextlib-source.sh dist
+          scripts/build-tdlib-openssl-source.sh dist
+          NEXTLIB_ARCHIVE="dist/nextlib-corresponding-source-1.11.1-0.16.0-tm4.tar.gz"
+          TDLIB_ARCHIVE="dist/tdlib-openssl-corresponding-source-1.8.67-1.1.1w.tar.gz"
+          for a in "$NEXTLIB_ARCHIVE" "$TDLIB_ARCHIVE"; do
+            [ -s "$a" ] || { echo "::error::Missing $a"; exit 1; }
+          done
+          tar -tzf "$NEXTLIB_ARCHIVE" | grep -q "lumiere/tmplayer-decoders.patch"
+          tar -tzf "$NEXTLIB_ARCHIVE" | grep -q "upstream-sources/ffmpeg-9.0.1.tar.gz"
+          tar -tzf "$NEXTLIB_ARCHIVE" | grep -q "upstream-sources/dav1d-1.5.4.tar.gz"
+          tar -tzf "$TDLIB_ARCHIVE" | grep -q "openssl-1.1.1w.tar.gz"
+          tar -tzf "$TDLIB_ARCHIVE" | grep -q "td-bc9c263e.tar.gz"
+          tar -tzf "$TDLIB_ARCHIVE" | grep -q "LICENSE-OPENSSL-EXCEPTION.md"
+          rm -rf dist/downloads dist/nextlib-corresponding-source-1.11.1-0.16.0-tm4 dist/tdlib-openssl-corresponding-source-1.8.67-1.1.1w
+          ls -la dist
+
+      - name: Upload Corresponding Source artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-sources
+          path: dist/*.tar.gz*
+          retention-days: 3
+          if-no-files-found: error
+
   publish:
     name: Publish GitHub Release
-    needs: [version, android]
+    needs: [version, android, sources]
+    if: github.event_name != 'workflow_dispatch' || inputs.test_build != true
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -140,15 +237,19 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Verify release files
+      - name: Verify release files and generate SHA256SUMS
         run: |
           VERSION="${{ needs.version.outputs.name }}"
-          for f in "Lumiere-$VERSION-universal.apk"; do
+          NEXTLIB_TAR="nextlib-corresponding-source-1.11.1-0.16.0-tm4.tar.gz"
+          TDLIB_TAR="tdlib-openssl-corresponding-source-1.8.67-1.1.1w.tar.gz"
+          for f in "Lumiere-$VERSION-universal.apk" "$NEXTLIB_TAR" "$TDLIB_TAR"; do
             if [ ! -s "dist/$f" ]; then
               echo "::error::dist/$f is missing"
               exit 1
             fi
           done
+          (cd dist && sha256sum "Lumiere-$VERSION-universal.apk" "$NEXTLIB_TAR" "$TDLIB_TAR" > SHA256SUMS)
+          (cd dist && sha256sum -c SHA256SUMS)
           ls -la dist
 
       - name: Attest build provenance
@@ -166,8 +267,13 @@ jobs:
           make_latest: ${{ needs.version.outputs.prerelease == 'true' && 'false' || 'true' }}
           generate_release_notes: true
           body: |
-            Release **Lumiere** (`v${{ needs.version.outputs.name }}`). See [CHANGELOG.md](CHANGELOG.md) for highlights.
+            Release **Lumiere** (`v${{ needs.version.outputs.name }}`). Forked from [TMPlayer](https://github.com/dracu-lah/TMPlayer) (GNU GPL-3.0-or-later, &copy; 2026 dracu-lah; modified for Lumiere, Dec 2026). See [CHANGELOG.md](CHANGELOG.md) for highlights.
 
-            | Platform | File |
+            | Artifact | File |
             | --- | --- |
             | Android TV, sticks and phones | `Lumiere-${{ needs.version.outputs.name }}-universal.apk` |
+            | NextLib + FFmpeg 9.0.1 + dav1d 1.5.4 + `-tm4` patch source | `nextlib-corresponding-source-1.11.1-0.16.0-tm4.tar.gz` |
+            | OpenSSL 1.1.1w + TDLib 1.8.67 + tdl-coroutines 15.0.0 source | `tdlib-openssl-corresponding-source-1.8.67-1.1.1w.tar.gz` |
+            | Release checksums | `SHA256SUMS` |
+
+            [GNU GPL-3.0](https://github.com/${{ github.repository }}/blob/${{ needs.version.outputs.tag }}/LICENSE) · [OpenSSL exception](https://github.com/${{ github.repository }}/blob/${{ needs.version.outputs.tag }}/LICENSE-OPENSSL-EXCEPTION.md) · [Third-party notices](https://github.com/${{ github.repository }}/blob/${{ needs.version.outputs.tag }}/THIRD_PARTY_NOTICES.md)

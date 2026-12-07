@@ -29,7 +29,7 @@ import java.security.MessageDigest
 import java.util.concurrent.CopyOnWriteArrayList
 
 /**
- * Installs a downloaded TMPlayer APK over this app (HX5), with as little asking as Android allows.
+ * Installs a downloaded Lumiere APK over this app (HX5), with as little asking as Android allows.
  *
  * - **Android 12 and later**: a `PackageInstaller` session. Where [SilentUpdateRule] allows it the
  *   session asks for no confirmation, and Android replaces the app and ends this process without a

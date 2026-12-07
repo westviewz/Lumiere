@@ -83,19 +83,25 @@ import com.lumiere.app.ui.update.openLink
 import com.lumiere.app.ui.update.readableUrl
 import kotlinx.coroutines.launch
 
+private enum class AboutDocument { Notices, Gpl }
+
 /**
  * Settings, then About: the version, the licence and its lack of warranty, and every link the
  * words in [About] list. A phone opens each link in the browser. A TV has none, so each one is a
- * QR code there instead, and the third-party notices are read in the app on both.
+ * QR code there instead, and both the third-party notices and the GPL licence text are read offline
+ * inside the app on both.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AboutScreen(onBack: () -> Unit) {
     val s = LocalStrings.current
-    var reading by remember { mutableStateOf(false) }
-    if (reading) {
-        BackHandler { reading = false }
-        NoticesScreen(onBack = { reading = false })
+    var reading by remember { mutableStateOf<AboutDocument?>(null) }
+    reading?.let { doc ->
+        BackHandler { reading = null }
+        when (doc) {
+            AboutDocument.Notices -> DocumentScreen(s.aboutNotices, About.noticesBody, onBack = { reading = null })
+            AboutDocument.Gpl -> DocumentScreen(s.aboutGplLicence, About.licenceBody, onBack = { reading = null })
+        }
         return
     }
 
@@ -147,7 +153,7 @@ fun AboutScreen(onBack: () -> Unit) {
                             ),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            // TMDB's logo with its notice, smaller than TMPlayer's own mark.
+                            // TMDB's logo with its notice, smaller than Lumiere's own mark.
                             if (group.tmdbLogo) com.lumiere.app.ui.about.TmdbMark(height = if (touch) 14.dp else 18.dp)
                             Text(
                                 note,
@@ -157,7 +163,7 @@ fun AboutScreen(onBack: () -> Unit) {
                         }
                     }
                 }
-                // The notices lead the first group: they are read here, not in a browser.
+                // The offline notices and GPL text lead the first group: readable with no network.
                 if (index == 0) {
                     item {
                         ActionRow(
@@ -165,7 +171,15 @@ fun AboutScreen(onBack: () -> Unit) {
                             subtitle = s.aboutNoticesDetail,
                             icon = TmIcons.List,
                             modifier = Modifier.focusRequester(first),
-                            onClick = { reading = true },
+                            onClick = { reading = AboutDocument.Notices },
+                        )
+                    }
+                    item {
+                        ActionRow(
+                            title = s.aboutGplLicence,
+                            subtitle = s.aboutGplLicenceDetail,
+                            icon = TmIcons.Gavel,
+                            onClick = { reading = AboutDocument.Gpl },
                         )
                     }
                 }
@@ -320,6 +334,12 @@ private fun Masthead() {
                 color = Tone.muted,
                 modifier = Modifier.widthIn(max = 720.dp),
             )
+            Text(
+                About.UPSTREAM_COPYRIGHT,
+                style = MaterialTheme.typography.bodySmall,
+                color = Tone.muted,
+                modifier = Modifier.widthIn(max = 720.dp),
+            )
         }
     }
 }
@@ -332,13 +352,12 @@ private fun iconFor(group: String): ImageVector = when (group) {
 }
 
 /**
- * THIRD_PARTY_NOTICES.md, compiled into the app, so it reads the same with no network and on a TV
- * with no browser. On a TV the whole page holds focus and the D-pad scrolls it, a screen at a time
- * less a little, since there is nothing in it to select.
+ * Offline legal document reader for THIRD_PARTY_NOTICES.md and the GPL-3.0 LICENSE, compiled
+ * into the app so it reads the same with no network and on a TV with no browser.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun NoticesScreen(onBack: () -> Unit) {
+private fun DocumentScreen(title: String, blocks: List<About.Block>, onBack: () -> Unit) {
     val s = LocalStrings.current
     val touch = isTouch()
     val state = rememberLazyListState()
@@ -390,7 +409,7 @@ private fun NoticesScreen(onBack: () -> Unit) {
                     )
                 }
             }
-            items(About.noticesBody) { block -> NoticeBlock(block) }
+            items(blocks) { block -> NoticeBlock(block) }
         }
     }
 
@@ -398,7 +417,7 @@ private fun NoticesScreen(onBack: () -> Unit) {
         Scaffold(
             topBar = {
                 TopAppBar(
-                    title = { M3Text(s.aboutNotices) },
+                    title = { M3Text(title) },
                     navigationIcon = {
                         com.lumiere.app.ui.components.IconTip(s.aboutBackToAbout, side = com.lumiere.app.ui.components.TipSide.Below) {
                             IconButton(onClick = onBack) {

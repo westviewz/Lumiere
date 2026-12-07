@@ -36,19 +36,23 @@ import com.lumiere.app.ui.i18n.LocalStrings
 import com.lumiere.app.ui.icons.TmIcons
 import com.lumiere.app.ui.theme.Tone
 
-/** The pages under Settings, About and help: About TMPlayer, and its third-party notices. */
-enum class AboutView { Links, Notices }
+/** The pages under Settings, About and help: About Lumiere, third-party notices, and GPL licence. */
+enum class AboutView { Links, Notices, Gpl }
 
 @Composable
 internal fun AboutView.title(): String {
     val s = LocalStrings.current
-    return if (this == AboutView.Notices) s.aboutNoticesTitle else s.settingsAbout
+    return when (this) {
+        AboutView.Notices -> s.aboutNoticesTitle
+        AboutView.Gpl -> s.aboutGplLicence
+        AboutView.Links -> s.settingsAbout
+    }
 }
 
 @Composable
 internal fun AboutView.backLabel(): String {
     val s = LocalStrings.current
-    return if (this == AboutView.Notices) s.aboutBackToAbout else s.aboutBackToSettings
+    return if (this == AboutView.Links) s.aboutBackToSettings else s.aboutBackToAbout
 }
 
 /**
@@ -75,20 +79,27 @@ internal fun SubPageTitle(title: String, backLabel: String, onBack: () -> Unit) 
 }
 
 /**
- * Settings, About and help, then About TMPlayer, on the desktop: the same words and links as the
+ * Settings, About and help, then About Lumiere, on the desktop: the same words and links as the
  * phone and TV (they live in [About]), drawn as Settings draws every page, in grouped rows beside
- * the list. The third-party notices open in the same place rather than in a browser, so they
- * read the same offline.
+ * the list. The third-party notices and GPL text open in the same place rather than in a browser,
+ * so they read the same offline.
  */
 @Composable
-internal fun AboutContent(view: AboutView, version: String, supporter: Boolean, onRead: () -> Unit) {
+internal fun AboutContent(
+    view: AboutView,
+    version: String,
+    supporter: Boolean,
+    onRead: () -> Unit,
+    onReadGpl: () -> Unit = {},
+) {
     when (view) {
-        AboutView.Links -> Links(version, supporter, onRead)
-        AboutView.Notices -> Notices()
+        AboutView.Links -> Links(version, supporter, onRead, onReadGpl)
+        AboutView.Notices -> DocumentBlocks(About.noticesBody)
+        AboutView.Gpl -> DocumentBlocks(About.licenceBody)
     }
 }
 
-/** About TMPlayer on its own with its title, for the render tests that draw it alone. */
+/** About Lumiere on its own with its title, for the render tests that draw it alone. */
 @Composable
 internal fun AboutPage(version: String, supporter: Boolean = false, onBack: () -> Unit) {
     Column(Modifier.padding(horizontal = 24.dp, vertical = 16.dp).widthIn(max = 760.dp)) {
@@ -98,7 +109,7 @@ internal fun AboutPage(version: String, supporter: Boolean = false, onBack: () -
 }
 
 @Composable
-private fun Links(version: String, supporter: Boolean, onRead: () -> Unit) {
+private fun Links(version: String, supporter: Boolean, onRead: () -> Unit, onReadGpl: () -> Unit) {
     val s = LocalStrings.current
     var supporting by remember { mutableStateOf(false) }
     if (supporting) SupportPopup(onClose = { supporting = false })
@@ -140,12 +151,13 @@ private fun Links(version: String, supporter: Boolean, onRead: () -> Unit) {
         }
         Text(About.LICENCE, style = MaterialTheme.typography.bodyMedium, color = Tone.muted)
         Text(About.WARRANTY, style = MaterialTheme.typography.bodySmall, color = Tone.muted)
+        Text(About.UPSTREAM_COPYRIGHT, style = MaterialTheme.typography.bodySmall, color = Tone.muted)
     }
 
     SettingsColumn(Modifier.padding(vertical = 4.dp), dividerStart = SettingsDividerStart) {
         About.groups(version, supporter = supporter).forEachIndexed { index, group ->
             Group(group.title)
-            // TMDB's logo with its notice, smaller than TMPlayer's own mark; the support group's
+            // TMDB's logo with its notice, smaller than Lumiere's own mark; the support group's
             // note says it is voluntary. Both sit over the group's card, in line with its words.
             if (group.tmdbLogo || group.note != null) {
                 Column(
@@ -167,9 +179,10 @@ private fun Links(version: String, supporter: Boolean, onRead: () -> Unit) {
                     OutlinedButton(onClick = { OpenExternal.browse(About.SPONSORS) }) { Text(s.supportSponsorGithub) }
                 }
             }
-            // The notices lead the first group: they are read here, not in a browser.
+            // The notices and GPL text lead the first group: read offline here, not in a browser.
             if (index == 0) {
                 Action(s.aboutNoticesTitle, s.aboutNoticesDetail, TmIcons.List, onClick = onRead)
+                Action(s.aboutGplLicence, s.aboutGplLicenceDetail, TmIcons.Gavel, onClick = onReadGpl)
             }
             if (group.support) {
                 Action(s.aboutShowQr, s.aboutShowQrDetail, TmIcons.Favorite) { supporting = true }
@@ -204,14 +217,14 @@ private fun iconFor(link: About.Link, group: About.Group): ImageVector = when {
 }
 
 @Composable
-private fun Notices() {
+private fun DocumentBlocks(blocks: List<About.Block>) {
     val type = MaterialTheme.typography
     SelectionContainer {
         Column(
             verticalArrangement = Arrangement.spacedBy(8.dp),
             modifier = Modifier.padding(start = SETTING_INSET, end = SETTING_INSET, top = 8.dp, bottom = 24.dp),
         ) {
-            About.noticesBody.forEach { block ->
+            blocks.forEach { block ->
                 when (block) {
                     is About.Block.Heading -> Text(
                         block.text,

@@ -359,13 +359,14 @@ fun SettingsPage(
         val about = aboutView?.takeIf { (open ?: if (wide) settingsCategories.first() else null) == SettingsCategory.About }
         // Troubleshooting and Setup choices open under Help: Back and Esc go there, and the list keeps Help lit.
         val listed = open?.parent ?: open
-        val aboutBack: () -> Unit = { aboutView = if (aboutView == AboutView.Notices) AboutView.Links else null }
+        val aboutBack: () -> Unit = { aboutView = if (aboutView == AboutView.Notices || aboutView == AboutView.Gpl) AboutView.Links else null }
         val aboutPage: @Composable (AboutView) -> Unit = { view ->
             AboutContent(
                 view,
                 version,
                 supporter = supportCounters.supporter,
                 onRead = { aboutView = AboutView.Notices },
+                onReadGpl = { aboutView = AboutView.Gpl },
             )
         }
         val closePage: () -> Unit = {

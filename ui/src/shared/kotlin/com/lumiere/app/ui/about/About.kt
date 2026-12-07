@@ -21,6 +21,9 @@ object About {
 
     val WARRANTY: String get() = L.aboutWarranty
 
+    /** Upstream attribution and modification summary displayed in About. */
+    const val UPSTREAM_COPYRIGHT = "Forked from TMPlayer (dracu-lah/TMPlayer) · © 2026 dracu-lah · Modified for Lumiere (Dec 2026)"
+
     const val SOURCE = "https://github.com/westviewz/Lumiere"
     const val NOTICES_ONLINE = "$SOURCE/blob/main/THIRD_PARTY_NOTICES.md"
     const val PRIVACY = ""
@@ -188,6 +191,11 @@ object About {
 
     /** The notices under a screen whose own title already says "Third-party notices". */
     val noticesBody: List<Block> by lazy { notices.filterNot { it is Block.Heading && it.level == 1 } }
+
+    /** Full GPL-3.0 LICENSE and LICENSE-OPENSSL-EXCEPTION.md texts, for reading offline. */
+    val licenceBlocks: List<Block> by lazy { readable(LicenseSource.TEXT) }
+
+    val licenceBody: List<Block> by lazy { licenceBlocks.filterNot { it is Block.Heading && it.level == 1 } }
 
     /**
      * Markdown turned into blocks a screen can draw without a Markdown renderer: wrapped lines

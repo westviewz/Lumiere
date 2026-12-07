@@ -51,7 +51,16 @@ class AboutTest {
         val first = About.notices.first()
         assertEquals(Block.Heading(1, "Third-party notices"), first)
         assertTrue(About.notices.any { it.text.contains("mediamp") })
+        assertTrue(About.notices.any { it.text.contains("Morphe") })
         assertTrue(About.notices.none { it.text.contains("<http") || it.text.contains("](") })
+    }
+
+    @Test
+    fun `the bundled gpl licence and openssl exception are complete`() {
+        val blocks = About.licenceBlocks
+        assertTrue(blocks.any { it.text.contains("GNU GENERAL PUBLIC LICENSE") })
+        assertTrue(blocks.any { it.text.contains("Version 3, 29 June 2007") })
+        assertTrue(blocks.any { it.text.contains("Additional permission for OpenSSL") })
     }
 
     @Test
