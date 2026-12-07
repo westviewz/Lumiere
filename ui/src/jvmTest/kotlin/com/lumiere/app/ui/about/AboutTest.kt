@@ -52,6 +52,8 @@ class AboutTest {
         assertEquals(Block.Heading(1, "Third-party notices"), first)
         assertTrue(About.notices.any { it.text.contains("mediamp") })
         assertTrue(About.notices.any { it.text.contains("Morphe") })
+        assertTrue(About.notices.any { it.text.contains("73170c345e6a762fc6a1f0301bb15218850023ef") })
+        assertTrue(About.notices.none { it.text.contains("SVG Repo", ignoreCase = true) })
         assertTrue(About.notices.none { it.text.contains("<http") || it.text.contains("](") })
     }
 

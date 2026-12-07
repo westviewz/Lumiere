@@ -6,6 +6,10 @@
 # Adapts upstream TMPlayer's build-nextlib-source.sh (dracu-lah/TMPlayer) for Lumiere
 # (westviewz/Lumiere). The "-tm4" suffix matches TM_REVISION in scripts/build-media3ext.sh.
 #
+# The output archive is standalone: unpacking nextlib-corresponding-source-1.11.1-0.16.0-tm4.tar.gz
+# and running `lumiere/rebuild-standalone.sh` rebuilds nextlib-media3ext-1.11.1-0.16.0-tm4.aar
+# directly from the bundled upstream tarballs and patch without requiring a Lumiere checkout.
+#
 # Usage: scripts/build-nextlib-source.sh [output dir]   (default: build/nextlib-source)
 set -euo pipefail
 
@@ -69,11 +73,54 @@ sed 's/\r$//' "$root/scripts/media3ext/tmplayer-decoders.patch" > "$norm_patch"
 patch -d "$stage/$TREE" -p1 --dry-run --silent < "$norm_patch"
 rm -f "$norm_patch"
 
-# Lumiere's patch and build script (with LF endings) beside the untouched upstream tree.
+# Lumiere's patch, repo helper script, and standalone rebuild script (with LF endings).
 mkdir -p "$stage/$TREE/lumiere"
 sed 's/\r$//' "$root/scripts/media3ext/tmplayer-decoders.patch" > "$stage/$TREE/lumiere/tmplayer-decoders.patch"
 sed 's/\r$//' "$root/scripts/build-media3ext.sh" > "$stage/$TREE/lumiere/build-media3ext.sh"
-chmod +x "$stage/$TREE/lumiere/build-media3ext.sh"
+
+cat > "$stage/$TREE/lumiere/rebuild-standalone.sh" <<'EOF'
+#!/usr/bin/env bash
+# Standalone rebuild script for Lumiere's patched nextlib-media3ext AAR directly from this unpacked
+# corresponding-source directory (no Lumiere checkout or upstream network fetch required).
+#
+# Requirements: JDK 17+, Android SDK ($ANDROID_HOME) with NDK 25.2.9519653 and CMake 3.22.1,
+# curl/tar/patch/make/meson/ninja/nasm/pkg-config, and sha256sum.
+#
+# Usage: ANDROID_HOME=/path/to/Android/Sdk ./lumiere/rebuild-standalone.sh
+set -euo pipefail
+
+tree=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+upstream="$tree/upstream-sources"
+
+if [ -z "${ANDROID_HOME:-}" ] && [ -f "$tree/local.properties" ]; then
+  ANDROID_HOME="$(sed -n 's/^sdk\.dir=//p' "$tree/local.properties" | tr -d '\r')"
+fi
+: "${ANDROID_HOME:?Set ANDROID_HOME or create local.properties with sdk.dir=...}"
+export ANDROID_HOME
+
+(cd "$upstream" && sha256sum -c SHA256SUMS)
+
+mkdir -p "$tree/ffmpeg/sources"
+[ -d "$tree/ffmpeg/sources/ffmpeg-9.0.1" ] || tar -xzf "$upstream/ffmpeg-9.0.1.tar.gz" -C "$tree/ffmpeg/sources"
+[ -d "$tree/ffmpeg/sources/dav1d-1.5.4" ] || tar -xzf "$upstream/dav1d-1.5.4.tar.gz" -C "$tree/ffmpeg/sources"
+[ -d "$tree/ffmpeg/sources/mbedtls-3.6.7" ] || tar -xjf "$upstream/mbedtls-3.6.7.tar.bz2" -C "$tree/ffmpeg/sources"
+
+if [ ! -f "$tree/media3ext/src/main/cpp/ffdemux.cpp" ]; then
+  patch -d "$tree" -p1 --forward --silent < "$tree/lumiere/tmplayer-decoders.patch"
+fi
+
+grep -q 'wmapro wmalossless' "$tree/ffmpeg/setup.sh" || { echo "patch verification failed (setup.sh)" >&2; exit 1; }
+[ -f "$tree/media3ext/src/main/cpp/ffdemux.cpp" ] || { echo "patch verification failed (ffdemux.cpp)" >&2; exit 1; }
+
+printf 'sdk.dir=%s\n' "$ANDROID_HOME" > "$tree/local.properties"
+chmod +x "$tree/gradlew" "$tree/ffmpeg/setup.sh"
+"$tree/gradlew" -p "$tree" --no-daemon --max-workers="${JOBS:-4}" :media3ext:assembleRelease
+
+out_aar="$tree/nextlib-media3ext-1.11.1-0.16.0-tm4.aar"
+cp "$tree/media3ext/build/outputs/aar/media3ext-release.aar" "$out_aar"
+echo "wrote $out_aar ($(du -h "$out_aar" | cut -f1))"
+EOF
+chmod +x "$stage/$TREE/lumiere/build-media3ext.sh" "$stage/$TREE/lumiere/rebuild-standalone.sh"
 
 upstream="$stage/$TREE/upstream-sources"
 mkdir -p "$upstream"
@@ -89,14 +136,31 @@ Lumiere (<https://github.com/westviewz/Lumiere>, forked from TMPlayer <https://g
 GNU GPL-3.0-or-later) bundles \`nextlib-media3ext\` $VERSION (\`io.github.anilbeesetti\`, by Anil Kumar
 Beesetti, GPL-3.0) patched with \`../lumiere/tmplayer-decoders.patch\` (revision \`$REVISION\`).
 
-The parent directory holds the unmodified NextLib source tree at tag \`v$VERSION\` (commit \`$COMMIT\`).
-\`../lumiere/build-media3ext.sh\` applies \`../lumiere/tmplayer-decoders.patch\` and builds the AAR with:
+The parent directory (\`../\`) holds the unmodified NextLib source tree at tag \`v$VERSION\` (commit \`$COMMIT\`).
+
+## Standalone Rebuild (Without Lumiere Repository)
+
+Requires Linux/macOS with JDK 17+, Android SDK (\`ndk;25.2.9519653\`, \`cmake;3.22.1\`), \`tar\`, \`patch\`,
+\`make\`, \`meson\`, \`ninja\`, \`nasm\`, \`pkg-config\`, and \`sha256sum\`.
+
+From the unpacked \`$TREE/\` directory:
+
+\`\`\`bash
+ANDROID_HOME=/path/to/Android/Sdk ./lumiere/rebuild-standalone.sh
+\`\`\`
+
+That script verifies \`upstream-sources/SHA256SUMS\`, extracts FFmpeg/dav1d/Mbed TLS into
+\`ffmpeg/sources/\` (offline), applies \`lumiere/tmplayer-decoders.patch\`, and runs NextLib's bundled
+\`./gradlew :media3ext:assembleRelease\` to produce \`nextlib-media3ext-$VERSION-$REVISION.aar\`.
+
+## What the \`$REVISION\` Patch Adds
+
 - Additional LGPL FFmpeg decoders (MPEG-4 Part 2, MS MPEG-4, VC-1, MJPEG, MPEG-1, WMV, H.263, FLV,
   Theora, DV, SVQ1/3, VP6, RealVideo, Cinepak, ProRes, FFV1, Huffyuv, Ut Video, WMA/MP1/MP2/Cook/RA/etc.)
-- JNI container reader (\`com.lumiere.app.player.demux.FfmpegDemuxNative\` / \`ffdemux.cpp\`) over libavformat
+- JNI container reader (\`com.lumiere.app.player.demux.FfmpegDemuxNative\` / \`ffdemux.cpp\`) over \`libavformat\`
 - Light video mode (\`fflight.h\`, dav1d frame threads, film grain option, YV12 frames)
 
-This directory holds the exact upstream source archives consumed by \`ffmpeg/setup.sh\`:
+## Bundled Upstream Archives (\`SHA256SUMS\`)
 
 | Component | Version | Licence | File |
 |---|---|---|---|

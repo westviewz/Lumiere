@@ -5,7 +5,7 @@
     "build_line": "Build {build}. {licence}",
     "contact": "Contact",
     "corresponding_source": "Corresponding source",
-    "corresponding_source_detail": "NextLib, FFmpeg, OpenSSL and TDLib source archives on this version's release",
+    "corresponding_source_detail": "NextLib, FFmpeg, OpenSSL, TDLib and Desugar source archives on this version's release",
     "corresponding_source_detail_ios": "The source of this version and of MPVKit, with mpv and FFmpeg, linked from its release",
     "data_and_law": "Your data and the law",
     "discussions_detail": "Questions, ideas and bug reports",

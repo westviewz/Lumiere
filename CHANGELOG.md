@@ -2,6 +2,13 @@
 
 All notable changes to Lumiere are documented in this file.
 
+## [1.4.6] - 2026-12-08
+
+### Licensing, Attribution & Release Packaging
+- **Upstream Attribution & Notices:** Restored TMPlayer (`dracu-lah/TMPlayer`, GPL-3.0-or-later, &copy; 2026 dracu-lah) provenance and December 2026 modification notices across `README.md`, `THIRD_PARTY_NOTICES.md`, and in-app About screens; added `Morphe` (GPL-3.0), full `dav1d` BSD-2-Clause and `Sentry` MIT notices, pinned `desugar_jdk_libs_nio 2.1.5` (`73170c345e`), corrected Lumiere icon provenance as original project artwork, restored `docs/promo-art/CREDITS.md`, and pruned obsolete non-shipped platform documentation.
+- **Offline GPL-3.0 & OpenSSL Licence Access:** Compiled full `LICENSE` and `LICENSE-OPENSSL-EXCEPTION.md` offline into Android (Phone & TV) and Desktop About screens (`LicenseSource.kt`).
+- **NextLib `-tm4` & Corresponding Source Releases:** Updated `.github/workflows/release.yml` to build patched `nextlib-media3ext-1.11.1-0.16.0-tm4.aar`, require `-PtmRequireMedia3ext=true`, verify `FfmpegDemuxNative` JNI symbols in both the AAR and APK, enforce production `KEYSTORE_BASE64` on releases, and generate/attach verified Corresponding Source archives (`nextlib-corresponding-source-1.11.1-0.16.0-tm4.tar.gz` with standalone `lumiere/rebuild-standalone.sh`, `tdlib-openssl-corresponding-source-1.8.67-1.1.1w.tar.gz`, and `desugar-jdk-libs-corresponding-source-2.1.5.tar.gz`) with `SHA256SUMS`.
+
 ## [1.4.5] - 2026-12-07
 
 ### Security

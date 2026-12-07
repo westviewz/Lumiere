@@ -191,22 +191,27 @@ jobs:
 
       - name: Build and verify Corresponding Source archives
         run: |
-          chmod +x scripts/build-nextlib-source.sh scripts/build-tdlib-openssl-source.sh
+          chmod +x scripts/build-nextlib-source.sh scripts/build-tdlib-openssl-source.sh scripts/build-desugar-source.sh
           mkdir -p dist
           scripts/build-nextlib-source.sh dist
           scripts/build-tdlib-openssl-source.sh dist
+          scripts/build-desugar-source.sh dist
           NEXTLIB_ARCHIVE="dist/nextlib-corresponding-source-1.11.1-0.16.0-tm4.tar.gz"
           TDLIB_ARCHIVE="dist/tdlib-openssl-corresponding-source-1.8.67-1.1.1w.tar.gz"
-          for a in "$NEXTLIB_ARCHIVE" "$TDLIB_ARCHIVE"; do
+          DESUGAR_ARCHIVE="dist/desugar-jdk-libs-corresponding-source-2.1.5.tar.gz"
+          for a in "$NEXTLIB_ARCHIVE" "$TDLIB_ARCHIVE" "$DESUGAR_ARCHIVE"; do
             [ -s "$a" ] || { echo "::error::Missing $a"; exit 1; }
           done
           tar -tzf "$NEXTLIB_ARCHIVE" | grep -q "lumiere/tmplayer-decoders.patch"
+          tar -tzf "$NEXTLIB_ARCHIVE" | grep -q "lumiere/rebuild-standalone.sh"
           tar -tzf "$NEXTLIB_ARCHIVE" | grep -q "upstream-sources/ffmpeg-9.0.1.tar.gz"
           tar -tzf "$NEXTLIB_ARCHIVE" | grep -q "upstream-sources/dav1d-1.5.4.tar.gz"
           tar -tzf "$TDLIB_ARCHIVE" | grep -q "openssl-1.1.1w.tar.gz"
           tar -tzf "$TDLIB_ARCHIVE" | grep -q "td-bc9c263e.tar.gz"
           tar -tzf "$TDLIB_ARCHIVE" | grep -q "LICENSE-OPENSSL-EXCEPTION.md"
-          rm -rf dist/downloads dist/nextlib-corresponding-source-1.11.1-0.16.0-tm4 dist/tdlib-openssl-corresponding-source-1.8.67-1.1.1w
+          tar -tzf "$DESUGAR_ARCHIVE" | grep -q "desugar_jdk_libs-73170c34.tar.gz"
+          tar -tzf "$DESUGAR_ARCHIVE" | grep -q "SHA256SUMS"
+          rm -rf dist/downloads dist/nextlib-corresponding-source-1.11.1-0.16.0-tm4 dist/tdlib-openssl-corresponding-source-1.8.67-1.1.1w dist/desugar-jdk-libs-corresponding-source-2.1.5
           ls -la dist
 
       - name: Upload Corresponding Source artifacts
@@ -242,13 +247,14 @@ jobs:
           VERSION="${{ needs.version.outputs.name }}"
           NEXTLIB_TAR="nextlib-corresponding-source-1.11.1-0.16.0-tm4.tar.gz"
           TDLIB_TAR="tdlib-openssl-corresponding-source-1.8.67-1.1.1w.tar.gz"
-          for f in "Lumiere-$VERSION-universal.apk" "$NEXTLIB_TAR" "$TDLIB_TAR"; do
+          DESUGAR_TAR="desugar-jdk-libs-corresponding-source-2.1.5.tar.gz"
+          for f in "Lumiere-$VERSION-universal.apk" "$NEXTLIB_TAR" "$TDLIB_TAR" "$DESUGAR_TAR"; do
             if [ ! -s "dist/$f" ]; then
               echo "::error::dist/$f is missing"
               exit 1
             fi
           done
-          (cd dist && sha256sum "Lumiere-$VERSION-universal.apk" "$NEXTLIB_TAR" "$TDLIB_TAR" > SHA256SUMS)
+          (cd dist && sha256sum "Lumiere-$VERSION-universal.apk" "$NEXTLIB_TAR" "$TDLIB_TAR" "$DESUGAR_TAR" > SHA256SUMS)
           (cd dist && sha256sum -c SHA256SUMS)
           ls -la dist
 
@@ -274,6 +280,7 @@ jobs:
             | Android TV, sticks and phones | `Lumiere-${{ needs.version.outputs.name }}-universal.apk` |
             | NextLib + FFmpeg 9.0.1 + dav1d 1.5.4 + `-tm4` patch source | `nextlib-corresponding-source-1.11.1-0.16.0-tm4.tar.gz` |
             | OpenSSL 1.1.1w + TDLib 1.8.67 + tdl-coroutines 15.0.0 source | `tdlib-openssl-corresponding-source-1.8.67-1.1.1w.tar.gz` |
+            | Desugar JDK Libs 2.1.5 (`73170c345e`) source | `desugar-jdk-libs-corresponding-source-2.1.5.tar.gz` |
             | Release checksums | `SHA256SUMS` |
 
             [GNU GPL-3.0](https://github.com/${{ github.repository }}/blob/${{ needs.version.outputs.tag }}/LICENSE) · [OpenSSL exception](https://github.com/${{ github.repository }}/blob/${{ needs.version.outputs.tag }}/LICENSE-OPENSSL-EXCEPTION.md) · [Third-party notices](https://github.com/${{ github.repository }}/blob/${{ needs.version.outputs.tag }}/THIRD_PARTY_NOTICES.md)

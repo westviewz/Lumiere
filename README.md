@@ -42,8 +42,9 @@ Release builds and their matching Corresponding Source archives are published on
 
 - **Android / Android TV:** `Lumiere-<version>-universal.apk`
 - **Corresponding Source archives (attached per release):**
-  - `nextlib-corresponding-source-1.11.1-0.16.0-tm4.tar.gz` (NextLib commit `2dc77cd2d9352bc308aa26782f9c77a320df510b`, Lumiere/TMPlayer `-tm4` patch & build script, FFmpeg `9.0.1`, dav1d `1.5.4`, Mbed TLS `3.6.7`, and `SHA256SUMS`; reproducible locally via `scripts/build-nextlib-source.sh`)
-  - `tdlib-openssl-corresponding-source-1.8.67-1.1.1w.tar.gz` (OpenSSL `1.1.1w`, TDLib `1.8.67`, `tdl-coroutines 15.0.0`, and `SHA256SUMS`; reproducible locally via `scripts/build-tdlib-openssl-source.sh`)
+  - `nextlib-corresponding-source-1.11.1-0.16.0-tm4.tar.gz` (NextLib commit `2dc77cd2d9352bc308aa26782f9c77a320df510b`, Lumiere/TMPlayer `-tm4` patch, standalone rebuild script `lumiere/rebuild-standalone.sh`, FFmpeg `9.0.1`, dav1d `1.5.4`, Mbed TLS `3.6.7`, and `SHA256SUMS`; reproducible via `scripts/build-nextlib-source.sh`)
+  - `tdlib-openssl-corresponding-source-1.8.67-1.1.1w.tar.gz` (OpenSSL `1.1.1w`, TDLib `1.8.67`, `tdl-coroutines 15.0.0`, and `SHA256SUMS`; reproducible via `scripts/build-tdlib-openssl-source.sh`)
+  - `desugar-jdk-libs-corresponding-source-2.1.5.tar.gz` (`google/desugar_jdk_libs` commit `73170c345e6a762fc6a1f0301bb15218850023ef`, `VERSION_JDK11_NIO.txt = 2.1.5`, and `SHA256SUMS`; reproducible via `scripts/build-desugar-source.sh`)
   - Lumiere application source at the corresponding release Git tag (`https://github.com/westviewz/Lumiere/releases/tag/v<version>`).
 
 ### Releasing via GitHub Actions
@@ -97,7 +98,7 @@ Lumiere is an unofficial Telegram client. Not affiliated with, endorsed by, or c
 - **Forked from TMPlayer:** Lumiere is a modified derivative work of [TMPlayer](https://github.com/dracu-lah/TMPlayer), originally licensed under **GNU GPL-3.0-or-later &copy; 2026 dracu-lah**.
 - **Modifications:** Modified for **Lumiere** beginning **December 2026** (commit `2adb9967e` on `2026-12-06` and subsequent releases `v1.4.0` - `v1.4.5` in **December 2026**), including Lumiere rebranding (`com.lumiere.app`), Home carousel and browsing UI updates, Android/Windows scope narrowing, and at-rest credential/TDLib database encryption hardening.
 - **SessionInstaller Attribution:** Android self-update session handling in [`SelfInstaller.kt`](app/src/main/java/com/lumiere/app/data/SelfInstaller.kt) and [`SelfInstallRules.kt`](app/src/main/java/com/lumiere/app/data/SelfInstallRules.kt) follows `SessionInstaller` from [Morphe Manager](https://github.com/MorpheApp/morphe-manager) (GPL-3.0).
-- **Icon Mark Note:** Lumiere's vector mark ([`art/lumiere.svg`](art/lumiere.svg)) inherits geometry adapted from TMPlayer's recoloured SVG Repo player mark (*"Player mark via SVG Repo, recoloured"*). Exact SVG Repo author URL and licence have not been independently verified; see [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+- **Icon Artwork:** Lumiere's application icon and vector mark ([`art/lumiere.svg`](art/lumiere.svg), `ic_logo.xml`, `AppLogo.kt`) are original Lumiere artwork created by the project owner, replacing upstream TMPlayer's icon.
 
 ### Software Licence
 

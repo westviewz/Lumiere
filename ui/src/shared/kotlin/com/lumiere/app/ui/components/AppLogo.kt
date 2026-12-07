@@ -27,7 +27,7 @@ import androidx.compose.ui.unit.sp
 import com.lumiere.app.ui.theme.Tone
 
 /**
- * The player mark as a vector, in its own colours: the same five paths as Android's
+ * The Lumiere mark as a vector, in its own colours: the same four paths as Android's
  * `res/drawable/ic_logo.xml`, for the places that have no Android resources (the desktop's window
  * icon and its sign in pane). Drawn with `Image`, never `Icon`, which would tint it flat.
  */
@@ -122,7 +122,7 @@ class BrandSize(val mark: Dp, val name: TextUnit, val gap: Dp) {
 enum class BrandLayout { Auto, Row, Stacked }
 
 /**
- * The mark and the name "TMPlayer" together, so whoever is looking knows which app this is
+ * The mark and the name "Lumiere" together, so whoever is looking knows which app this is
  * (user, 2026-10-22): side by side when the row fits in the width given, otherwise the name
  * centred under the mark. [BrandBadge] ("Beta" in the browser) follows the name, under it when
  * even that line has no room. The name is never cut short.
