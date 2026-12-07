@@ -7,8 +7,12 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.File
 import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
 import java.nio.file.Files
+import java.nio.file.Path
 import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.AclEntry
 import java.nio.file.attribute.AclEntryFlag
 import java.nio.file.attribute.AclEntryPermission
@@ -99,17 +103,27 @@ class AesGcmSecretCodec(
         } ?: throw SecretCodecException("Local encryption key unavailable")
 
         return try {
+            val plainBytes = plain.toByteArray(Charsets.UTF_8)
             val cipher = Cipher.getInstance(TRANSFORMATION)
             val iv = if (useProviderIv) {
                 cipher.init(Cipher.ENCRYPT_MODE, key)
-                cipher.iv?.takeIf { it.isNotEmpty() }
-                    ?: throw SecretCodecException("Provider did not generate GCM IV")
+                cipher.iv?.takeIf { it.size == IV_BYTES }
+                    ?: throw SecretCodecException("Provider did not generate valid 12-byte GCM IV")
             } else {
                 ByteArray(IV_BYTES).also(random::nextBytes).also { generated ->
                     cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(TAG_BITS, generated))
                 }
             }
-            val ciphertext = cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
+            val tagBits = runCatching {
+                cipher.parameters?.getParameterSpec(GCMParameterSpec::class.java)?.tLen
+            }.getOrNull()
+            if (tagBits != null && tagBits != TAG_BITS) {
+                throw SecretCodecException("Unexpected GCM tag length: $tagBits")
+            }
+            val ciphertext = cipher.doFinal(plainBytes)
+            if (ciphertext.size != plainBytes.size + TAG_BYTES) {
+                throw SecretCodecException("Unexpected GCM ciphertext length")
+            }
             val enc = Base64.getEncoder()
             "${SecretCodec.PREFIX}${enc.encodeToString(iv)}:${enc.encodeToString(ciphertext)}"
         } catch (error: SecretCodecException) {
@@ -139,10 +153,13 @@ class AesGcmSecretCodec(
         return try {
             val dec = Base64.getDecoder()
             val iv = dec.decode(body.substring(0, sep))
-            if (iv.isEmpty()) {
+            if (iv.size != IV_BYTES) {
                 return UnprotectResult.Failed(stored, keyUnavailable = false)
             }
             val ciphertext = dec.decode(body.substring(sep + 1))
+            if (ciphertext.size < TAG_BYTES) {
+                return UnprotectResult.Failed(stored, keyUnavailable = false)
+            }
             val cipher = Cipher.getInstance(TRANSFORMATION)
             cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TAG_BITS, iv))
             UnprotectResult.Ok(String(cipher.doFinal(ciphertext), Charsets.UTF_8), encrypted = true)
@@ -166,6 +183,7 @@ class AesGcmSecretCodec(
         const val TRANSFORMATION = "AES/GCM/NoPadding"
         const val IV_BYTES = 12
         const val TAG_BITS = 128
+        const val TAG_BYTES = TAG_BITS / 8
         val random = SecureRandom()
     }
 }
@@ -226,11 +244,38 @@ object SecretFiles {
         return true
     }
 
+    internal interface ReplacementOps {
+        fun atomicMove(source: Path, target: Path)
+        fun standardMove(source: Path, target: Path)
+        fun renameTo(source: File, target: File): Boolean
+        fun writeInPlace(target: File, bytes: ByteArray)
+    }
+
+    private object DefaultReplacementOps : ReplacementOps {
+        override fun atomicMove(source: Path, target: Path) {
+            Files.move(source, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+        }
+
+        override fun standardMove(source: Path, target: Path) {
+            Files.move(source, target, StandardCopyOption.REPLACE_EXISTING)
+        }
+
+        override fun renameTo(source: File, target: File): Boolean = source.renameTo(target)
+
+        override fun writeInPlace(target: File, bytes: ByteArray) {
+            writeSyncedBytes(target.toPath(), bytes, truncateExisting = true)
+        }
+    }
+
     fun writeAtomic(file: File, text: String) {
         writeAtomicBytes(file, text.toByteArray(Charsets.UTF_8))
     }
 
     fun writeAtomicBytes(file: File, bytes: ByteArray) {
+        writeAtomicBytes(file, bytes, DefaultReplacementOps)
+    }
+
+    internal fun writeAtomicBytes(file: File, bytes: ByteArray, ops: ReplacementOps) {
         val parent = file.parentFile
         if (parent != null) {
             if (!parent.isDirectory && !parent.mkdirs() && !parent.isDirectory) {
@@ -239,39 +284,118 @@ object SecretFiles {
             setOwnerOnlyDir(parent)
         }
         val temp = File(parent, file.name + ".tmp")
-        runCatching { Files.deleteIfExists(temp.toPath()) }
+        val backup = File(parent, file.name + ".bak")
         val tempPath = temp.toPath()
+        val targetPath = file.toPath()
+        val backupPath = backup.toPath()
         val dirPath = (parent ?: File(".")).toPath()
+        runCatching { Files.deleteIfExists(tempPath) }
         try {
             val isPosix = runCatching {
                 Files.getFileAttributeView(dirPath, PosixFileAttributeView::class.java) != null
             }.getOrDefault(false)
-            if (isPosix) {
-                val attrs = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------"))
-                Files.createFile(tempPath, attrs)
-            } else {
-                Files.createFile(tempPath)
-                setOwnerOnly(temp)
-            }
-            Files.write(tempPath, bytes)
+            createRestrictedFile(temp, isPosix)
+            writeSyncedBytes(tempPath, bytes, truncateExisting = false)
             setOwnerOnly(temp)
-            try {
-                Files.move(tempPath, file.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
-            } catch (_: Throwable) {
-                if (!temp.renameTo(file)) {
-                    if (file.exists() && !file.delete()) {
-                        throw IOException("Could not replace ${file.name}")
-                    }
-                    if (!temp.renameTo(file)) {
-                        throw IOException("Could not rename temporary file to ${file.name}")
-                    }
-                }
+            if (!Files.isRegularFile(tempPath) || !Files.readAllBytes(tempPath).contentEquals(bytes)) {
+                throw IOException("Temporary secret file verification failed for ${file.name}")
             }
+
+            replaceVerifiedTemp(file, temp, backup, targetPath, tempPath, backupPath, bytes, isPosix, ops)
             setOwnerOnly(file)
         } catch (error: Throwable) {
             runCatching { Files.deleteIfExists(tempPath) }
             if (error is IOException) throw error
             throw IOException("Failed writing ${file.name}", error)
+        }
+    }
+
+    private fun replaceVerifiedTemp(
+        file: File,
+        temp: File,
+        backup: File,
+        targetPath: Path,
+        tempPath: Path,
+        backupPath: Path,
+        bytes: ByteArray,
+        isPosix: Boolean,
+        ops: ReplacementOps,
+    ) {
+        if (runCatching { ops.atomicMove(tempPath, targetPath) }.isSuccess) {
+            return
+        }
+        if (runCatching { ops.standardMove(tempPath, targetPath) }.isSuccess) {
+            return
+        }
+        if (runCatching { ops.renameTo(temp, file) }.getOrDefault(false)) {
+            if (Files.isRegularFile(targetPath) && Files.readAllBytes(targetPath).contentEquals(bytes)) {
+                return
+            }
+        }
+        if (!file.exists()) {
+            throw IOException("Could not place new secret file ${file.name}")
+        }
+
+        // Safe non-atomic fallback: verify a restricted backup copy before overwriting in place.
+        val originalBytes = Files.readAllBytes(targetPath)
+        runCatching { Files.deleteIfExists(backupPath) }
+        var keepBackup = false
+        try {
+            createRestrictedFile(backup, isPosix)
+            writeSyncedBytes(backupPath, originalBytes, truncateExisting = false)
+            setOwnerOnly(backup)
+            if (!Files.isRegularFile(backupPath) || !Files.readAllBytes(backupPath).contentEquals(originalBytes)) {
+                throw IOException("Could not verify backup copy for ${file.name}")
+            }
+
+            try {
+                ops.writeInPlace(file, bytes)
+                if (!Files.isRegularFile(targetPath) || !Files.readAllBytes(targetPath).contentEquals(bytes)) {
+                    throw IOException("Replacement verification failed for ${file.name}")
+                }
+            } catch (writeError: Throwable) {
+                val restored = runCatching {
+                    writeSyncedBytes(targetPath, originalBytes, truncateExisting = true)
+                    setOwnerOnly(file)
+                    Files.isRegularFile(targetPath) && Files.readAllBytes(targetPath).contentEquals(originalBytes)
+                }.getOrDefault(false)
+                if (!restored) {
+                    keepBackup = true
+                    Logger.w(TAG, "Failed restoring ${file.name}; preserving backup copy")
+                }
+                throw IOException("Could not replace ${file.name}", writeError)
+            }
+        } finally {
+            if (!keepBackup) {
+                runCatching { Files.deleteIfExists(backupPath) }
+            }
+            runCatching { Files.deleteIfExists(tempPath) }
+        }
+    }
+
+    private fun createRestrictedFile(file: File, isPosix: Boolean) {
+        val path = file.toPath()
+        if (isPosix) {
+            val attrs = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------"))
+            Files.createFile(path, attrs)
+        } else {
+            Files.createFile(path)
+            setOwnerOnly(file)
+        }
+    }
+
+    private fun writeSyncedBytes(path: Path, bytes: ByteArray, truncateExisting: Boolean) {
+        val options = if (truncateExisting) {
+            arrayOf(StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)
+        } else {
+            arrayOf(StandardOpenOption.WRITE)
+        }
+        FileChannel.open(path, *options).use { channel ->
+            val buf = ByteBuffer.wrap(bytes)
+            while (buf.hasRemaining()) {
+                channel.write(buf)
+            }
+            channel.force(true)
         }
     }
 }
@@ -327,10 +451,8 @@ object TdDatabaseKey {
 
         when (val existing = readKeyResult(keyFile, codec)) {
             is KeyReadResult.Ok -> {
+                upgradeUnsealedKey(keyFile, existing, codec, requireSealed)?.let { return@synchronized it }
                 if (pendingFile.isFile) runCatching { pendingFile.delete() }
-                if (!existing.wasEncrypted && codec !== SecretCodec.Plain) {
-                    saveKey(keyFile, existing.key, codec, requireSealed)
-                }
                 return@synchronized StartKeyResult.Ready(existing.key, usedPending = false)
             }
             is KeyReadResult.Invalid -> {
@@ -344,6 +466,7 @@ object TdDatabaseKey {
 
         when (val pending = readKeyResult(pendingFile, codec)) {
             is KeyReadResult.Ok -> {
+                upgradeUnsealedKey(pendingFile, pending, codec, requireSealed)?.let { return@synchronized it }
                 return@synchronized StartKeyResult.Ready(pending.key, usedPending = true)
             }
             is KeyReadResult.Invalid -> {
@@ -391,10 +514,12 @@ object TdDatabaseKey {
                     StandardCopyOption.ATOMIC_MOVE,
                 )
             } catch (_: Throwable) {
-                if (!pendingFile.renameTo(keyFile)) {
-                    pendingFile.copyTo(keyFile, overwrite = true)
-                    SecretFiles.setOwnerOnly(keyFile)
-                    pendingFile.delete()
+                if (runCatching {
+                        Files.move(pendingFile.toPath(), keyFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                    }.isFailure && !pendingFile.renameTo(keyFile)
+                ) {
+                    SecretFiles.writeAtomicBytes(keyFile, pendingFile.readBytes())
+                    runCatching { Files.deleteIfExists(pendingFile.toPath()) }
                 }
             }
             SecretFiles.setOwnerOnly(keyFile)
@@ -518,6 +643,32 @@ object TdDatabaseKey {
                 KeyReadResult.Ok(bytes, wasEncrypted = unsealed.encrypted)
             }
         }
+    }
+
+    private fun upgradeUnsealedKey(
+        file: File,
+        entry: KeyReadResult.Ok,
+        codec: SecretCodec,
+        requireSealed: Boolean,
+    ): StartKeyResult.UnreadableKey? {
+        if (entry.wasEncrypted) return null
+        if (codec === SecretCodec.Plain) {
+            return if (requireSealed) {
+                StartKeyResult.UnreadableKey(
+                    reason = "Secure key storage is unavailable for sealing ${file.name}.",
+                    keyUnavailable = true,
+                )
+            } else {
+                null
+            }
+        }
+        if (!saveKey(file, entry.key, codec, requireSealed) && requireSealed) {
+            return StartKeyResult.UnreadableKey(
+                reason = "Could not persist sealed ${file.name}.",
+                keyUnavailable = true,
+            )
+        }
+        return null
     }
 
     private fun saveKey(file: File, key: ByteArray, codec: SecretCodec, requireSealed: Boolean): Boolean {

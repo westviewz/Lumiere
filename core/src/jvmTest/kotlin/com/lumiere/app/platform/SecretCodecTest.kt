@@ -370,6 +370,7 @@ class SecretCodecTest {
         try {
             val key = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
             val codec = AesGcmSecretCodec(useProviderIv = true) { key }
+            val callerIvCodec = AesGcmSecretCodec(useProviderIv = false) { key }
             val dbDir = File(dir, "tdlib").apply { mkdirs() }
             val rawKey = ByteArray(32) { it.toByte() }
             val encoded = java.util.Base64.getEncoder().encodeToString(rawKey)
@@ -381,6 +382,173 @@ class SecretCodecTest {
             val migratedText = File(dbDir, TdDatabaseKey.KEY_FILE).readText()
             assertTrue("Plaintext .db.key should upgrade in place to enc:v1:", migratedText.startsWith(SecretCodec.PREFIX))
             assertEquals(encoded, codec.unprotect(migratedText))
+
+            // Cross-mode backward compatibility: secrets sealed with caller-supplied 12-byte IV remain decryptable.
+            val legacySealed = callerIvCodec.protect("legacy-token-value")
+            assertEquals("legacy-token-value", codec.unprotect(legacySealed))
+            val providerSealed = codec.protect("provider-token-value")
+            assertEquals("provider-token-value", callerIvCodec.unprotect(providerSealed))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `aes gcm codec enforces 12-byte iv and 128-bit authentication tag on encrypt and decrypt`() {
+        val key = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+        val codec = AesGcmSecretCodec(useProviderIv = true) { key }
+        val dec = java.util.Base64.getDecoder()
+        val enc = java.util.Base64.getEncoder()
+
+        val sealed = codec.protect("payload")
+        val parts = sealed.removePrefix(SecretCodec.PREFIX).split(':')
+        assertEquals(2, parts.size)
+        val iv = dec.decode(parts[0])
+        val ciphertext = dec.decode(parts[1])
+        assertEquals(12, iv.size)
+        assertEquals("Expected 128-bit (16-byte) GCM tag overhead", "payload".toByteArray(Charsets.UTF_8).size + 16, ciphertext.size)
+
+        // Reject valid ciphertext re-encrypted under a non-12-byte IV (8 bytes and 16 bytes).
+        for (badLen in listOf(8, 16)) {
+            val badIv = ByteArray(badLen) { 7 }
+            val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(javax.crypto.Cipher.ENCRYPT_MODE, key, javax.crypto.spec.GCMParameterSpec(128, badIv))
+            val badCt = cipher.doFinal("payload".toByteArray(Charsets.UTF_8))
+            val forged = "${SecretCodec.PREFIX}${enc.encodeToString(badIv)}:${enc.encodeToString(badCt)}"
+            assertTrue("Non-12-byte IV ($badLen) must be rejected", codec.unprotectResult(forged) is UnprotectResult.Failed)
+            assertEquals("", codec.unprotect(forged))
+        }
+
+        // Reject truncated ciphertext shorter than 128-bit tag.
+        val truncated = "${SecretCodec.PREFIX}${parts[0]}:${enc.encodeToString(ByteArray(12))}"
+        assertTrue(codec.unprotectResult(truncated) is UnprotectResult.Failed)
+
+        // Reject tampered authentication tag byte.
+        val tampered = ciphertext.copyOf().also { it[it.lastIndex] = (it[it.lastIndex].toInt() xor 0xFF).toByte() }
+        val tamperedToken = "${SecretCodec.PREFIX}${parts[0]}:${enc.encodeToString(tampered)}"
+        assertTrue(codec.unprotectResult(tamperedToken) is UnprotectResult.Failed)
+        assertEquals("", codec.unprotect(tamperedToken))
+    }
+
+    @Test
+    fun `legacy unsealed db key migration fails closed and preserves original key when sealing fails`() {
+        val dir = Files.createTempDirectory("legacy-unsealed-fail").toFile()
+        try {
+            val dbDir = File(dir, "tdlib").apply { mkdirs() }
+            val rawKey = ByteArray(32) { (it + 3).toByte() }
+            val encoded = java.util.Base64.getEncoder().encodeToString(rawKey)
+            val keyFile = File(dbDir, TdDatabaseKey.KEY_FILE)
+            SecretFiles.writeAtomic(keyFile, encoded)
+
+            // Locking codec fails protect(); requireSealed=true must fail closed AND keep original .db.key intact.
+            val locked = AesGcmSecretCodec(useProviderIv = true) { null }
+            val blocked = TdDatabaseKey.resolveForStart(dbDir, legacyDbExists = true, codec = locked, requireSealed = true)
+            assertTrue("Expected UnreadableKey when sealing unsealed .db.key fails", blocked is TdDatabaseKey.StartKeyResult.UnreadableKey)
+            assertTrue(keyFile.isFile)
+            assertEquals(encoded, keyFile.readText().trim())
+
+            // Plain codec must also fail closed when requireSealed=true, leaving original .db.key untouched.
+            val blockedPlain = TdDatabaseKey.resolveForStart(dbDir, legacyDbExists = true, codec = SecretCodec.Plain, requireSealed = true)
+            assertTrue(blockedPlain is TdDatabaseKey.StartKeyResult.UnreadableKey)
+            assertEquals(encoded, keyFile.readText().trim())
+
+            // Once Keystore/codec recovers, the preserved original key migrates cleanly to enc:v1:.
+            val working = testCodec()
+            val recovered = TdDatabaseKey.resolveForStart(dbDir, legacyDbExists = true, codec = working, requireSealed = true)
+                as TdDatabaseKey.StartKeyResult.Ready
+            assertArrayEquals(rawKey, recovered.key)
+            assertTrue(keyFile.readText().startsWith(SecretCodec.PREFIX))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `atomic replacement falls back safely without deleting original key when moves fail`() {
+        val dir = Files.createTempDirectory("secret-replace-fallback").toFile()
+        try {
+            val target = File(dir, TdDatabaseKey.KEY_FILE)
+            val tmp = File(dir, "${TdDatabaseKey.KEY_FILE}.tmp")
+            val bak = File(dir, "${TdDatabaseKey.KEY_FILE}.bak")
+            SecretFiles.writeAtomic(target, "original-sealed-key")
+
+            // 1. Atomic move unsupported -> falls back cleanly to standardMove.
+            SecretFiles.writeAtomicBytes(
+                target,
+                "standard-move-key".toByteArray(Charsets.UTF_8),
+                object : SecretFiles.ReplacementOps {
+                    override fun atomicMove(source: java.nio.file.Path, target: java.nio.file.Path) {
+                        throw java.io.IOException("ATOMIC_MOVE unsupported")
+                    }
+
+                    override fun standardMove(source: java.nio.file.Path, target: java.nio.file.Path) {
+                        Files.move(source, target, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                    }
+
+                    override fun renameTo(source: File, target: File): Boolean = false
+                    override fun writeInPlace(target: File, bytes: ByteArray) = fail("unexpected writeInPlace")
+                },
+            )
+            assertEquals("standard-move-key", target.readText())
+            assertFalse(tmp.exists())
+            assertFalse(bak.exists())
+
+            // 2. All move/rename primitives fail -> uses verified backup + in-place write.
+            SecretFiles.writeAtomicBytes(
+                target,
+                "backup-swap-key".toByteArray(Charsets.UTF_8),
+                object : SecretFiles.ReplacementOps {
+                    override fun atomicMove(source: java.nio.file.Path, target: java.nio.file.Path) {
+                        throw java.io.IOException("atomic blocked")
+                    }
+
+                    override fun standardMove(source: java.nio.file.Path, target: java.nio.file.Path) {
+                        throw java.io.IOException("move blocked")
+                    }
+
+                    override fun renameTo(source: File, target: File): Boolean = false
+
+                    override fun writeInPlace(target: File, bytes: ByteArray) {
+                        // Backup file must already exist and hold previous content before overwriting.
+                        assertTrue("Backup file must exist before in-place overwrite", bak.isFile)
+                        assertEquals("standard-move-key", bak.readText())
+                        target.writeBytes(bytes)
+                    }
+                },
+            )
+            assertEquals("backup-swap-key", target.readText())
+            assertFalse(tmp.exists())
+            assertFalse(bak.exists())
+
+            // 3. Partial mid-write failure during fallback restores original key from backup and cleans up.
+            try {
+                SecretFiles.writeAtomicBytes(
+                    target,
+                    "corrupted-replacement".toByteArray(Charsets.UTF_8),
+                    object : SecretFiles.ReplacementOps {
+                        override fun atomicMove(source: java.nio.file.Path, target: java.nio.file.Path) {
+                            throw java.io.IOException("atomic blocked")
+                        }
+
+                        override fun standardMove(source: java.nio.file.Path, target: java.nio.file.Path) {
+                            throw java.io.IOException("move blocked")
+                        }
+
+                        override fun renameTo(source: File, target: File): Boolean = false
+
+                        override fun writeInPlace(target: File, bytes: ByteArray) {
+                            // Simulate truncated/corrupted write followed by I/O error.
+                            target.writeText("partial-")
+                            throw java.io.IOException("disk error mid-write")
+                        }
+                    },
+                )
+                fail("Expected IOException when every replacement strategy fails")
+            } catch (_: java.io.IOException) {
+            }
+            assertEquals("Original key must be restored verbatim after replacement failure", "backup-swap-key", target.readText())
+            assertFalse(".tmp must be cleaned up on failure", tmp.exists())
+            assertFalse(".bak must be cleaned up once original key is restored", bak.exists())
         } finally {
             dir.deleteRecursively()
         }

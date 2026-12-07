@@ -135,7 +135,7 @@ android {
         // upgrade of the wrong one; nothing here goes to a store. For sideloading, equal codes are
         // what lets somebody who took the universal file swap to the arm64 one without Android
         // refusing it as a downgrade, which an offset scheme would cause in one direction.
-        val tmVersionName = (findProperty("tmVersionName") as String?) ?: "1.4.4"
+        val tmVersionName = (findProperty("tmVersionName") as String?) ?: "1.4.5"
         versionCode = (findProperty("tmVersionCode") as String?)?.toInt() ?: releaseVersionCode(tmVersionName)
         versionName = tmVersionName
 
@@ -208,6 +208,7 @@ android {
         // weight in resources.arsc. Revisit the moment the UI itself is localised.
         androidResources.localeFilters += listOf("en")
 
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     // Per-ABI APKs beside the universal one. This was tried and dropped once, on the grounds that
@@ -492,6 +493,12 @@ dependencies {
     // The unit tests run against android.jar stubs, whose org.json returns nothing, and the UI
     // text catalog is parsed with org.json. The real library goes first on the test classpath.
     testImplementation(libs.json)
+
+    androidTestImplementation(libs.junit)
+    androidTestImplementation(libs.androidx.test.core)
+    androidTestImplementation(libs.androidx.test.ext.junit)
+    androidTestImplementation(libs.androidx.test.runner)
+    androidTestImplementation(libs.kotlinx.coroutines.test)
 }
 
 /**

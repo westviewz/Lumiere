@@ -2,6 +2,13 @@
 
 All notable changes to Lumiere are documented in this file.
 
+## [1.4.5] - 2026-12-07
+
+### Security
+- **Strict AES-GCM IV & Tag Validation (`AesGcmSecretCodec`):** Enforced exact 12-byte IV length on both encryption and decryption alongside explicit 128-bit GCM authentication-tag checks on provider-generated ciphertexts.
+- **Safe Atomic & Fallback Key Replacement (`SecretFiles` / `TdDatabaseKey`):** Removed unsafe target deletion prior to replacement, verified temporary file contents with `FileChannel.force(true)` and owner-only permissions before replacement, added verified backup-and-restore fallback for non-atomic moves, and failed closed when upgrading unsealed `.db.key` / `.db.key.pending` files with `requireSealed = true`.
+- **Android Keystore Instrumentation Suite (`AndroidSecretCodecInstrumentationTest`):** Added real `AndroidKeyStore` instrumentation tests covering key generation, caller-IV rejection, fresh 12-byte IV generation, tag tampering, truncated ciphertext, invalid IV lengths, legacy key migration, and key invalidation.
+
 ## [1.4.4] - 2026-12-07
 
 ### Fixes
