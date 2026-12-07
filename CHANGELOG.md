@@ -2,6 +2,11 @@
 
 All notable changes to Lumiere are documented in this file.
 
+## [1.4.4] - 2026-12-07
+
+### Fixes
+- **Android Keystore GCM Encryption (`AndroidSecretCodec` / `AesGcmSecretCodec`):** Fixed `InvalidAlgorithmParameterException` on Android devices when sealing TDLib database keys and local credentials by letting `AndroidKeyStore` generate its randomized 12-byte GCM IV internally (`useProviderIv = true`) instead of passing a caller-supplied `GCMParameterSpec`. Automatically upgrades any unsealed `.db.key` left by earlier versions.
+
 ## [1.4.3] - 2026-12-07
 
 Updated all in-app update feed, download, changelog, support, and repository URLs to point directly to `westviewz/Lumiere`.

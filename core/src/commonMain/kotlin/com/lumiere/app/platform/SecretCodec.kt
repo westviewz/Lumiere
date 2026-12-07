@@ -75,9 +75,15 @@ object PlatformSecrets {
 /**
  * AES-256-GCM envelope shared by Android Keystore and Desktop key wrappers.
  *
+ * When [useProviderIv] is true (AndroidKeyStore with `randomizedEncryptionRequired = true`),
+ * `Cipher.init(ENCRYPT_MODE, key)` lets the Keystore provider generate the random 12-byte IV
+ * instead of passing a caller-supplied `GCMParameterSpec`, which AndroidKeyStore rejects with
+ * `InvalidAlgorithmParameterException`.
+ *
  * Never downgrades to plaintext when [keyProvider] is unavailable or encryption fails.
  */
 class AesGcmSecretCodec(
+    private val useProviderIv: Boolean = false,
     private val keyProvider: () -> SecretKey?,
 ) : SecretCodec {
 
@@ -93,12 +99,21 @@ class AesGcmSecretCodec(
         } ?: throw SecretCodecException("Local encryption key unavailable")
 
         return try {
-            val iv = ByteArray(IV_BYTES).also(random::nextBytes)
             val cipher = Cipher.getInstance(TRANSFORMATION)
-            cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(TAG_BITS, iv))
+            val iv = if (useProviderIv) {
+                cipher.init(Cipher.ENCRYPT_MODE, key)
+                cipher.iv?.takeIf { it.isNotEmpty() }
+                    ?: throw SecretCodecException("Provider did not generate GCM IV")
+            } else {
+                ByteArray(IV_BYTES).also(random::nextBytes).also { generated ->
+                    cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(TAG_BITS, generated))
+                }
+            }
             val ciphertext = cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
             val enc = Base64.getEncoder()
             "${SecretCodec.PREFIX}${enc.encodeToString(iv)}:${enc.encodeToString(ciphertext)}"
+        } catch (error: SecretCodecException) {
+            throw error
         } catch (error: Throwable) {
             Logger.w(TAG, "Could not protect local secret: ${error.javaClass.simpleName}")
             throw SecretCodecException("Could not protect local secret", error)
@@ -124,7 +139,7 @@ class AesGcmSecretCodec(
         return try {
             val dec = Base64.getDecoder()
             val iv = dec.decode(body.substring(0, sep))
-            if (iv.size != IV_BYTES) {
+            if (iv.isEmpty()) {
                 return UnprotectResult.Failed(stored, keyUnavailable = false)
             }
             val ciphertext = dec.decode(body.substring(sep + 1))
@@ -313,6 +328,9 @@ object TdDatabaseKey {
         when (val existing = readKeyResult(keyFile, codec)) {
             is KeyReadResult.Ok -> {
                 if (pendingFile.isFile) runCatching { pendingFile.delete() }
+                if (!existing.wasEncrypted && codec !== SecretCodec.Plain) {
+                    saveKey(keyFile, existing.key, codec, requireSealed)
+                }
                 return@synchronized StartKeyResult.Ready(existing.key, usedPending = false)
             }
             is KeyReadResult.Invalid -> {

@@ -363,6 +363,28 @@ class SecretCodecTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun `provider-iv codec seals without caller iv and upgrades unsealed db key in place`() {
+        val dir = Files.createTempDirectory("provider-iv").toFile()
+        try {
+            val key = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+            val codec = AesGcmSecretCodec(useProviderIv = true) { key }
+            val dbDir = File(dir, "tdlib").apply { mkdirs() }
+            val rawKey = ByteArray(32) { it.toByte() }
+            val encoded = java.util.Base64.getEncoder().encodeToString(rawKey)
+            SecretFiles.writeAtomic(File(dbDir, TdDatabaseKey.KEY_FILE), encoded)
+
+            val res = TdDatabaseKey.resolveForStart(dbDir, legacyDbExists = true, codec = codec, requireSealed = true)
+                as TdDatabaseKey.StartKeyResult.Ready
+            assertArrayEquals(rawKey, res.key)
+            val migratedText = File(dbDir, TdDatabaseKey.KEY_FILE).readText()
+            assertTrue("Plaintext .db.key should upgrade in place to enc:v1:", migratedText.startsWith(SecretCodec.PREFIX))
+            assertEquals(encoded, codec.unprotect(migratedText))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }
 
 private class DummyMetaCache : com.lumiere.app.online.MetaCacheStore {

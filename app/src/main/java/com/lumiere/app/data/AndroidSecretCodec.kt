@@ -20,7 +20,7 @@ object AndroidSecretCodec {
     private const val TAG = "AndroidSecretCodec"
 
     fun create(keyProvider: () -> SecretKey? = ::getOrCreateKey): SecretCodec =
-        AesGcmSecretCodec(keyProvider)
+        AesGcmSecretCodec(useProviderIv = true, keyProvider = keyProvider)
 
     @Synchronized
     internal fun getOrCreateKey(provider: String = PROVIDER): SecretKey? = runCatching {
