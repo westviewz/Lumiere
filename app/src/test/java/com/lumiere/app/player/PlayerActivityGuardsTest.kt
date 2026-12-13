@@ -15,7 +15,7 @@ class PlayerActivityGuardsTest {
 
     private val source: String by lazy {
         val here = File("src/main/java/com/lumiere/app/player/PlayerActivity.kt")
-        (if (here.exists()) here else File("app/${here.path}")).readText()
+        (if (here.exists()) here else File("app/${here.path}")).readText().replace("\r\n", "\n")
     }
 
     private fun body(start: String, end: String = "\n    }\n"): String {
@@ -67,5 +67,15 @@ class PlayerActivityGuardsTest {
         val wait = source.substringAfter("kotlinx.coroutines.withTimeoutOrNull(AVAILABILITY_WAIT_MS) {").substringBefore("} ?: LocalFileAvailability.Missing")
         assertTrue("com.lumiere.app.data.runCatchingCancellable { Td.localFileAvailability(fileId) }" in wait)
         assertFalse(" runCatching { Td.localFileAvailability" in wait)
+    }
+
+    @Test
+    fun `a touch that begins while locked is ignored after unlock until the finger lifts`() {
+        val dispatch = body("override fun dispatchTouchEvent(event: android.view.MotionEvent): Boolean {")
+        assertTrue("if (action == android.view.MotionEvent.ACTION_DOWN) {\n            ignoreTouchUntilUp = false" in dispatch)
+        assertTrue("if (locked) {\n            // Touches that begin while locked" in dispatch)
+        assertTrue("if (ignoreTouchUntilUp) {" in dispatch)
+        val lock = body("private fun lockScreen() {")
+        assertTrue("gestures?.cancel()" in lock)
     }
 }

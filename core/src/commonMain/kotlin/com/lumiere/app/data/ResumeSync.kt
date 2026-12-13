@@ -420,7 +420,7 @@ object ResumeSync {
             if (!push) return Outcome.Done(received, wrote = false, dropped = 0)
 
             val encoded = SyncDocuments.encode(merged.copy(account = myId, updatedAt = now, appVersion = appVersion))
-            val changed = files.isEmpty() || unreadable || files.size > 1 || !sameLists(remote, encoded.doc)
+            val changed = files.isEmpty() || unreadable || files.size > 1 || needsRename(files) || !sameLists(remote, encoded.doc)
             var wrote = false
             if (changed) {
                 // The channel is checked again right before the write: the reads and the merge took time,
@@ -492,47 +492,64 @@ object ResumeSync {
         return if (at == chat || (at == 0L && chat == saved)) settings.resumeSyncFileNow() else 0L
     }
 
-    /** Every sync file in Saved Messages: the one remembered, by its caption, pinned, or recent. Newest first. */
+    /** Every sync file in Saved Messages: the one remembered, by its caption (current or legacy), pinned, or recent. Current name first, then newest. */
     private suspend fun findFiles(td: TdlClient, chatId: Long, known: Long): List<Message> {
         val found = LinkedHashMap<Long, Message>()
         fun keep(message: Message?) {
             if (message != null && isFile(message) && message.sendingState == null) found[message.id] = message
         }
         if (known != 0L) keep(waited { td.getMessage(chatId, known) }.valueOrNull)
-        waited { td.searchChatMessages(chatId, null, FILE_TAG, null, 0, 0, SEARCH_LIMIT, SearchMessagesFilterDocument()) }
-            .valueOrNull?.messages?.forEach { keep(it) }
+        for (tag in listOf(FILE_TAG, LEGACY_FILE_TAG)) {
+            waited { td.searchChatMessages(chatId, null, tag, null, 0, 0, SEARCH_LIMIT, SearchMessagesFilterDocument()) }
+                .valueOrNull?.messages?.forEach { keep(it) }
+        }
         keep(td.getChatPinnedMessage(chatId).valueOrNull)
         if (found.isEmpty()) {
             // Not indexed yet, or search not answering: the newest messages, from TDLib's own copy.
             td.getChatHistory(chatId, 0, 0, HISTORY_LIMIT, false).valueOrNull?.messages?.forEach { keep(it) }
         }
-        return found.values.sortedWith(compareByDescending<Message> { it.date }.thenByDescending { it.id })
+        return found.values.sortedWith(
+            compareByDescending<Message> { isCurrentFile(it) }
+                .thenByDescending { it.date }
+                .thenByDescending { it.id },
+        )
     }
 
-    private fun isFile(message: Message): Boolean {
+    internal fun isCurrentFile(message: Message): Boolean {
         val content = message.content as? MessageDocument ?: return false
-        return content.caption?.text?.trimStart()?.startsWith(FILE_TAG) == true &&
-            content.document?.fileName.orEmpty().startsWith(FILE_STEM)
+        return content.caption.text.trimStart().startsWith(FILE_TAG) &&
+            content.document.fileName.startsWith(FILE_STEM)
     }
 
-    private sealed interface Download {
+    internal fun isLegacyFile(message: Message): Boolean {
+        val content = message.content as? MessageDocument ?: return false
+        return content.caption.text.trimStart().startsWith(LEGACY_FILE_TAG) &&
+            content.document.fileName.startsWith(LEGACY_FILE_STEM)
+    }
+
+    internal fun isFile(message: Message): Boolean = isCurrentFile(message) || isLegacyFile(message)
+
+    internal fun needsRename(files: List<Message>): Boolean = files.any { !isCurrentFile(it) }
+
+    internal sealed interface Download {
         class Bytes(val bytes: ByteArray) : Download
         data object TooLarge : Download
         class Failed(val reason: String) : Download
     }
 
-    private suspend fun download(td: TdlClient, message: Message): Download {
-        val file = (message.content as? MessageDocument)?.document?.document ?: return Download.TooLarge
-        if (file.size > SyncDocuments.MAX_READ_BYTES || file.expectedSize > SyncDocuments.MAX_READ_BYTES) return Download.TooLarge
-        if (file.local?.isDownloadingCompleted != true) {
-            val result = withTimeoutOrNull(DOWNLOAD_TIMEOUT_MS) { waited { td.downloadFile(file.id, 1, 0, 0, true) } }
-                ?: return Download.Failed(L.settingsResumeSyncOffline)
-            if (result !is TdlResult.Success) return Download.Failed(Failures.humanise(result.errorMessage ?: "download"))
-        }
-        val data = waited { td.readFilePart(file.id, 0, 0) }
-        val bytes = data.valueOrNull?.data ?: return Download.Failed(Failures.humanise(data.errorMessage ?: "read"))
-        return Download.Bytes(bytes)
-    }
+    private suspend fun download(td: TdlClient, message: Message): Download =
+        SyncFileDownloader.download(
+            client = object : SyncFileClient {
+                override val fileUpdates get() = td.fileUpdates
+                override suspend fun downloadFile(fileId: Int) = waited { td.downloadFile(fileId, 1, 0, 0, true) }.toSyncCall()
+                override suspend fun readFilePart(fileId: Int) = waited { td.readFilePart(fileId, 0, 0) }.toSyncCall()
+            },
+            message = message,
+            uploadDir = uploadDir(),
+            cacheDir = cacheDir(),
+            legacyUploadDir = legacyUploadDir(),
+            timeoutMs = DOWNLOAD_TIMEOUT_MS,
+        )
 
     private sealed interface WriteResult {
         data object Written : WriteResult
@@ -556,6 +573,7 @@ object ResumeSync {
     ): WriteResult {
         val dir = uploadDir() ?: return WriteResult.Failed("no folder")
         sweep(dir)
+        legacyUploadDir()?.let(::sweep)
         // Nothing half written: the copy for the upload needs room first, and a full disk is said so.
         if (!hasRoomFor(dir, bytes.size.toLong())) return WriteResult.Failed(L.syncchannelNoSpace)
         val now = System.currentTimeMillis()
@@ -619,8 +637,17 @@ object ResumeSync {
     internal fun uploadDir(): File? {
         val paths = Td.paths ?: return null
         val parent = paths.databaseDir.parentFile ?: paths.databaseDir
-        return File(parent, "tmplayer-sync").takeIf { it.isDirectory || it.mkdirs() }
+        return File(parent, FILE_STEM).takeIf { it.isDirectory || it.mkdirs() }
     }
+
+    private fun legacyUploadDir(): File? {
+        val paths = Td.paths ?: return null
+        val parent = paths.databaseDir.parentFile ?: paths.databaseDir
+        return File(parent, LEGACY_FILE_STEM).takeIf { it.isDirectory }
+    }
+
+    /** TDLib's own cache directory for downloaded files, or null before [Td.start]. */
+    internal fun cacheDir(): File? = Td.paths?.filesDir
 
     /** Room for the file's copy (and what TDLib makes of it) on the disk [dir] is on; unknown room counts as enough. */
     internal fun hasRoomFor(dir: File, bytes: Long): Boolean {
@@ -628,10 +655,9 @@ object ResumeSync {
         return free <= 0L || free >= bytes * 3 + MIN_FREE_BYTES
     }
 
-    /** Uploads of an hour ago and more: Telegram has them by now. */
+    /** Uploads of an hour ago and more: Telegram has them by now, unless a sync read is using them. */
     internal fun sweep(dir: File) {
-        val old = System.currentTimeMillis() - 60 * 60 * 1000L
-        dir.listFiles()?.forEach { if (it.lastModified() < old) it.deleteRecursively() }
+        SyncFileAccess.sweep(dir)
     }
 
     // ---- what came without this device's file id ------------------------------------------------
@@ -734,8 +760,10 @@ object ResumeSync {
     }
 
     /** The caption the file is found by; a hashtag, so Telegram's search finds it at once. */
-    const val FILE_TAG = "#TMPlayerSyncFile"
-    private const val FILE_STEM = "tmplayer-sync"
+    const val FILE_TAG = "#LumiereSyncFile"
+    private const val LEGACY_FILE_TAG = "#TMPlayerSyncFile"
+    private const val FILE_STEM = "lumiere-sync"
+    private const val LEGACY_FILE_STEM = "tmplayer-sync"
     private const val TAG = "ResumeSync"
     private const val START_DELAY_MS = SyncScheduler.START_DELAY_MS
     private const val PULL_TIMEOUT_MS = 2_500L

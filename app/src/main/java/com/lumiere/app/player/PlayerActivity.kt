@@ -3905,28 +3905,44 @@ class PlayerActivity : FragmentActivity(), TrackPickerHost {
      * picker: they carry buttons, and a button nobody can press is worse than no gesture at all.
      */
     override fun dispatchTouchEvent(event: android.view.MotionEvent): Boolean {
+        val action = event.actionMasked
+        if (action == android.view.MotionEvent.ACTION_DOWN) {
+            ignoreTouchUntilUp = false
+        }
         // On the cast screen every touch is the screen's own; the stopped picture has no gestures.
         if (cast?.casting == true) return super.dispatchTouchEvent(event)
         val surface = touchSurface
         val pickerOpen =
             TrackPickerFragment.isOpen(supportFragmentManager)
         if (locked) {
+            // Touches that begin while locked (such as holding the unlock pill) belong to the shield
+            // until the finger lifts, even if unlockScreen() runs mid-hold before ACTION_UP.
+            ignoreTouchUntilUp = action != android.view.MotionEvent.ACTION_UP &&
+                action != android.view.MotionEvent.ACTION_CANCEL
             // The shield over everything takes the touch; it offers the way out and nothing else.
             return super.dispatchTouchEvent(event)
+        }
+        if (ignoreTouchUntilUp) {
+            if (action == android.view.MotionEvent.ACTION_UP ||
+                action == android.view.MotionEvent.ACTION_CANCEL
+            ) {
+                ignoreTouchUntilUp = false
+            }
+            return true
         }
         if (surface == null || inPictureInPicture || pickerOpen || morePanel?.isOpen == true ||
             statusOverlay.visibility == View.VISIBLE
         ) {
             // A hold or a scrub that was under way when the sheet came up still has to end.
-            if (event.actionMasked == android.view.MotionEvent.ACTION_UP ||
-                event.actionMasked == android.view.MotionEvent.ACTION_CANCEL
+            if (action == android.view.MotionEvent.ACTION_UP ||
+                action == android.view.MotionEvent.ACTION_CANCEL
             ) {
                 gestures?.cancel()
             }
             return super.dispatchTouchEvent(event)
         }
         // A touch that starts on the zoom's figure is the figure's tap (Reset zoom), controls or not.
-        if (event.actionMasked == android.view.MotionEvent.ACTION_DOWN) {
+        if (action == android.view.MotionEvent.ACTION_DOWN) {
             touchOnZoomChip = feedback?.isOnZoomChip(event.rawX, event.rawY) == true ||
                 feedback?.isOnBrightnessPill(event.rawX, event.rawY) == true
         }
@@ -3937,6 +3953,9 @@ class PlayerActivity : FragmentActivity(), TrackPickerHost {
 
     /** True for the whole of a touch that began on the zoom's figure. */
     private var touchOnZoomChip = false
+
+    /** True while a touch that began on the lock shield is still down after [unlockScreen]. */
+    private var ignoreTouchUntilUp = false
 
     // ---- free zoom (phone) --------------------------------------------------------------------
 
@@ -9350,6 +9369,7 @@ class PlayerActivity : FragmentActivity(), TrackPickerHost {
         undoChip?.hide()
         if (locked) return
         locked = true
+        gestures?.cancel()
         wakeEndWatch()
         // The lock is invisible to a hand on a lap: it is felt going on and coming off.
         findViewById<View>(R.id.player_root)?.haptic(com.lumiere.app.ui.components.Haptic.Confirm, touchPrefs.haptics)
@@ -9510,6 +9530,7 @@ class PlayerActivity : FragmentActivity(), TrackPickerHost {
     private fun unlockScreen() {
         if (!locked) return
         locked = false
+        touchOnZoomChip = false
         wakeEndWatch()
         findViewById<View>(R.id.player_root)?.haptic(com.lumiere.app.ui.components.Haptic.ToggleOff, touchPrefs.haptics)
         unlockHeldKey = 0

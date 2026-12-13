@@ -2,6 +2,13 @@
 
 All notable changes to Lumiere are documented in this file.
 
+## [1.4.7] - 2026-12-13
+
+### Fixes
+- **Cross-Device Sync File Reads (`ResumeSync` / `SyncFileDownload`):** Fixed subsequent syncs failing with `"File is not inside the cache"` (`"Telegram didn't answer"`) by validating canonicalized local paths inside the upload or TDLib cache directories, reading completed local sync files directly with `MAX_READ_BYTES` enforcement, coordinating `sweep` cleanup against active reads, and waiting for `UpdateFile` completion when a local file is missing.
+- **Lumiere Sync File Naming (`ResumeSync`):** Renamed the Telegram sync attachment and hashtag from `tmplayer-sync.json.gz` (`#TMPlayerSyncFile`) to `lumiere-sync.json.gz` (`#LumiereSyncFile`), automatically recognizing and upgrading existing pinned `tmplayer-sync.json.gz` sync messages in place.
+- **Player Lock / Unlock Touch Guard (`PlayerActivity` / `PlayerGestures`):** Prevented trailing `ACTION_MOVE` / `ACTION_UP` events from a hold-to-unlock touch from leaking into `PlayerGestures` and triggering an unintended scrub/seek after unlocking mid-touch.
+
 ## [1.4.6] - 2026-12-08
 
 ### Licensing, Attribution & Release Packaging

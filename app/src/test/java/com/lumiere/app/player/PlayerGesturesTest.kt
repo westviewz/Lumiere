@@ -27,6 +27,7 @@ class PlayerGesturesTest {
     private val height = 1080
     private val levels = mutableListOf<Pair<Boolean, Float>>()
     private val holds = mutableListOf<Boolean>()
+    private val seeks = mutableListOf<Long>()
     private var dragBegins = 0
     private var scrubs = 0
     private var edges = 0 to 0
@@ -43,7 +44,9 @@ class PlayerGesturesTest {
             onSkip = {},
             onLevel = { brightness, fraction, _ -> levels += brightness to fraction },
             onScrub = { _, _, _, _ -> scrubs++ },
+            positionMs = { 60_000L },
             durationMs = { 3_600_000L },
+            onSeekTo = { seeks += it },
             onHold = { holds += it },
             systemEdges = { edges },
             onDragBegin = { dragBegins++ },
@@ -138,6 +141,44 @@ class PlayerGesturesTest {
         send(MotionEvent.ACTION_UP, width / 2f, 500f)
         assertEquals(listOf(true, false), holds)
         assertFalse(gestures.controlsVisible)
+    }
+
+    @Test
+    fun orphanedMoveAndUpAfterUnlockDoNotScrubOrSeek() {
+        // Prior touch (e.g. tapping the lock control) left GestureDetector's last down event at
+        // another coordinate; the unlock-pill hold begins while locked so gestures never saw DOWN.
+        send(MotionEvent.ACTION_DOWN, width * 0.85f, 200f)
+        send(MotionEvent.ACTION_UP, width * 0.85f, 200f)
+
+        // Unlock completes mid-hold and the finger drifts slightly before lifting.
+        downTime = clock
+        send(MotionEvent.ACTION_MOVE, width * 0.50f, 900f)
+        send(MotionEvent.ACTION_MOVE, width * 0.52f, 902f)
+        send(MotionEvent.ACTION_UP, width * 0.52f, 902f)
+
+        assertEquals(0, scrubs)
+        assertTrue(seeks.isEmpty())
+        assertTrue(levels.isEmpty())
+        assertEquals(0, dragBegins)
+    }
+
+    @Test
+    fun cancelStopsInFlightGestureAndIgnoresTrailingMovesUntilNextDown() {
+        send(MotionEvent.ACTION_DOWN, width * 0.50f, 500f)
+        send(MotionEvent.ACTION_MOVE, width * 0.65f, 500f)
+        assertTrue(scrubs > 0)
+        val scrubsBeforeCancel = scrubs
+
+        gestures.cancel()
+        send(MotionEvent.ACTION_MOVE, width * 0.80f, 500f)
+        send(MotionEvent.ACTION_UP, width * 0.80f, 500f)
+
+        assertEquals(scrubsBeforeCancel, scrubs)
+        assertTrue(seeks.isEmpty())
+
+        // The next touch starting with DOWN works normally.
+        dragUp(x = width * 0.15f)
+        assertTrue(levels.any { it.first })
     }
 
     private companion object {

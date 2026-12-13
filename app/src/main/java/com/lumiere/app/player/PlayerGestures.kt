@@ -129,6 +129,9 @@ class PlayerGestures(
     /** True for the whole of a touch whose first event was a palm: the picture ignores it (WP-35). */
     private var palm = false
 
+    /** True only while a gesture that began with [MotionEvent.ACTION_DOWN] here is in flight. */
+    private var tracking = false
+
     /** The run of double taps in progress, for the "+20 seconds" total. */
     private val counter = SeekCounter()
 
@@ -323,19 +326,30 @@ class PlayerGestures(
         viewWidth = width
         viewHeight = height
         if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            tracking = true
             onChrome = isOnChrome(event.rawX, event.rawY)
             // The platform's own palm label only: devices report 0 or a constant for touchMajor, so
             // no contact size gate (engineer correction 26).
             palm = event.pointerCount > 0 && event.getToolType(0) == TOOL_TYPE_PALM
+        } else if (!tracking) {
+            // An orphaned MOVE/UP whose DOWN belonged to an overlay (e.g. holding the unlock pill
+            // until it unlocked mid-touch) must not be fed to GestureDetector against a stale DOWN.
+            return false
         }
         val finished = event.actionMasked == MotionEvent.ACTION_UP ||
             event.actionMasked == MotionEvent.ACTION_CANCEL
         if (palm) {
-            if (finished) palm = false
+            if (finished) {
+                palm = false
+                tracking = false
+            }
             return false
         }
         if (onChrome) {
-            if (finished) onChrome = false
+            if (finished) {
+                onChrome = false
+                tracking = false
+            }
             return false
         }
         pinch.onTouchEvent(event)
@@ -355,6 +369,7 @@ class PlayerGestures(
             scaling = false
             pinched = false
             endZoom()
+            tracking = false
         }
         return false
     }
@@ -366,6 +381,13 @@ class PlayerGestures(
      * hold ran on at double speed under "Watch again", and the next tap committed a stale scrub.
      */
     fun cancel() {
+        if (tracking) {
+            val now = SystemClock.uptimeMillis()
+            val cancelled = MotionEvent.obtain(now, now, MotionEvent.ACTION_CANCEL, 0f, 0f, 0)
+            pinch.onTouchEvent(cancelled)
+            detector.onTouchEvent(cancelled)
+            cancelled.recycle()
+        }
         if (dragKind == DRAG_SEEK) onScrubEnd()
         if (holding) {
             holding = false
@@ -379,6 +401,7 @@ class PlayerGestures(
         endZoom()
         onChrome = false
         palm = false
+        tracking = false
     }
 
     /**
