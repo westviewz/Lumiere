@@ -544,13 +544,20 @@ class MusicHomeAndOfflineUiTest {
         rule.onNodeWithText(L.musicSettingsWifiOnly).performClick()
         assertTrue(wifiOnly)
 
+        rule.onNodeWithTag(MUSIC_SETTINGS_SCREEN_TAG).performScrollToNode(hasText(L.musicTileOfflineSaved(count = 1) + " | Internal"))
         rule.onNodeWithText(L.musicTileOfflineSaved(count = 1) + " | Internal").assertIsDisplayed()
 
         rule.onNodeWithTag(MUSIC_SETTINGS_SCREEN_TAG).performScrollToNode(hasText(L.musicSettingsClearCaches))
         rule.onNodeWithText(L.musicSettingsClearCaches).performClick()
+        rule.onNodeWithText(L.musicSettingsClearCachesTitle).assertIsDisplayed()
+        assertEquals(0, clearedCaches)
+        rule.onNodeWithText(L.commonCancel).performClick()
+        assertEquals(0, clearedCaches)
+        rule.onNodeWithText(L.musicSettingsClearCaches).performClick()
+        rule.onNodeWithText(L.commonClear).performClick()
         rule.waitForIdle()
         assertEquals(1, clearedCaches)
-        rule.onNodeWithText(L.musicSettingsCachesCleared).assertIsDisplayed()
+        rule.onNodeWithText(L.musicSettingsCacheSizes(artwork = L.messages.formatter.size(0L), lyrics = L.messages.formatter.size(0L))).assertIsDisplayed()
 
         rule.onNodeWithTag(MUSIC_SETTINGS_SCREEN_TAG).performScrollToNode(hasText(L.logsSave))
         rule.onNodeWithText(L.logsSave).performClick()
