@@ -141,6 +141,9 @@ class DownloadService : Service() {
     @Volatile
     private var stopping = false
 
+    @Volatile
+    private var timedOut = false
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
@@ -156,6 +159,12 @@ class DownloadService : Service() {
         watchTheNetwork()
         yieldToPlayback()
         followProfiles()
+        scope.launch {
+            com.lumiere.app.player.MusicRuntime.offlineSnapshotFlow().drop(1).collect {
+                refresh()
+                stopWhenIdle()
+            }
+        }
     }
 
     /**
@@ -193,6 +202,7 @@ class DownloadService : Service() {
             all
         }
         jobs.forEach { it.cancel() }
+        runCatching { com.lumiere.app.player.MusicRuntime.pauseOfflineDownloads() }
         lines.clear()
         Log.i(TAG, "A profile switch: ${jobs.size} download(s) of the last profile stopped")
         refresh()
@@ -301,6 +311,7 @@ class DownloadService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         // A start means this service is wanted again, whatever the last one decided.
         stopping = false
+        timedOut = false
         lastStartId = startId
         // Android gives a few seconds from startForegroundService to this call, whatever the
         // intent turns out to be, so the notification goes up before anything else is decided.
@@ -327,6 +338,7 @@ class DownloadService : Service() {
                 if (ids != null) ids.forEach(::resume) else resume(intent.fileId())
                 NoticeActions.cancel(this, intent)
             }
+            ACTION_MUSIC_TICK -> Unit
             else -> Unit
         }
         pump()
@@ -347,6 +359,7 @@ class DownloadService : Service() {
      */
     override fun onTimeout(startId: Int, fgsType: Int) {
         Log.w(TAG, "The system's time for this foreground service is up, stopping (type $fgsType)")
+        timedOut = true
         stopping = true
         runCatching { stopForegroundRemoving() }
         runCatching { notifier().cancel(SUMMARY_ID) }
@@ -374,6 +387,12 @@ class DownloadService : Service() {
         OfflineDownloads.active.value.values
             .filter { it.stage == OfflineDownloads.Stage.Yielding }
             .forEach { OfflineDownloads.stage(it.fileId, OfflineDownloads.Stage.Paused) }
+        // Music downloads run on App.backgroundScope directly rather than inside DownloadService,
+        // so normal service stops / refused foreground starts must not kill them; only OS dataSync
+        // foreground-timeout pauses active background music transfers cleanly.
+        if (timedOut) {
+            runCatching { com.lumiere.app.player.MusicRuntime.pauseOfflineDownloads() }
+        }
         scope.cancel()
         super.onDestroy()
     }
@@ -1004,6 +1023,10 @@ class DownloadService : Service() {
             refresh()
             return
         }
+        if (com.lumiere.app.player.MusicRuntime.hasOfflineWork()) {
+            refresh()
+            return
+        }
         // The terminal notifications stay: "downloaded" and "did not finish" are both things the
         // viewer wants to find later. Only the ongoing one holding the service up goes, and it is
         // marked as gone before it is taken down so that nothing arriving late puts it back.
@@ -1248,6 +1271,18 @@ class DownloadService : Service() {
                     .addAction(cancelAction(rows.size))
                     .build()
             }
+            val musicTrack = if (rows.isEmpty()) com.lumiere.app.player.MusicRuntime.activeOfflineNotificationTrack() else null
+            if (musicTrack != null) {
+                val frac = musicTrack.progressFraction
+                return builder
+                    .setContentTitle(musicTrack.title)
+                    .setContentText(
+                        frac?.let { Translator.messages.formatter.percent(it.toDouble()) }
+                            ?: L.notifyDownloadingForLater,
+                    )
+                    .setProgress(100, ((frac ?: 0f) * 100).toInt(), frac == null)
+                    .build()
+            }
             val title = when {
                 paused > 0 -> L.notifyPaused(count = paused)
                 queued > 0 -> L.notifyStarting(count = queued)
@@ -1377,6 +1412,7 @@ class DownloadService : Service() {
         const val ACTION_CANCEL = "com.lumiere.app.action.CANCEL_DOWNLOAD"
         const val ACTION_PAUSE = "com.lumiere.app.action.PAUSE_DOWNLOAD"
         const val ACTION_RESUME = "com.lumiere.app.action.RESUME_DOWNLOAD"
+        const val ACTION_MUSIC_TICK = "com.lumiere.app.action.MUSIC_DOWNLOAD_TICK"
 
         const val EXTRA_FILE_ID = "fileId"
 

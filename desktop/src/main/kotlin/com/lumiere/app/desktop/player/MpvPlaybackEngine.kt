@@ -21,6 +21,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -33,9 +34,11 @@ import androidx.compose.ui.graphics.toComposeImageBitmap
 import kotlinx.coroutines.withContext
 import org.openani.mediamp.PlaybackEvent
 import org.openani.mediamp.features.Screenshots
+import org.openani.mediamp.mpv.JvmMpvMediampPlayer
 import org.openani.mediamp.mpv.MPVHandle
 import org.openani.mediamp.mpv.MpvMediampPlayer
 import org.openani.mediamp.source.MediaData
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.swing.SwingUtilities
 import kotlin.math.roundToInt
@@ -89,13 +92,18 @@ object MpvNatives {
  *
  * @param hwdec mpv's `hwdec`; `auto-safe` by default, `no` for the force software setting.
  */
-class MpvPlaybackEngine(hwdec: String = OpenPrefs.HWDEC_AUTO) : PlaybackEngine {
+class MpvPlaybackEngine(hwdec: String = OpenPrefs.HWDEC_AUTO, audioOnly: Boolean = false) : PlaybackEngine {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default + com.lumiere.app.platform.JobFailures.handler("MpvPlaybackEngine"))
 
-    val player: MpvMediampPlayer
+    private val audioDispatcher = if (audioOnly) Executors.newSingleThreadExecutor { task ->
+        Thread(task, "LumiereAudio").apply { isDaemon = true }
+    }.asCoroutineDispatcher() else null
 
-    private val handle: MPVHandle get() = player.impl as MPVHandle
+    private val nativePlayer: JvmMpvMediampPlayer
+    val player: MpvMediampPlayer get() = nativePlayer as MpvMediampPlayer
+
+    private val handle: MPVHandle get() = nativePlayer.impl as MPVHandle
 
     private val _state = MutableStateFlow(PlaybackStatus())
     override val state: StateFlow<PlaybackStatus> = _state.asStateFlow()
@@ -136,8 +144,12 @@ class MpvPlaybackEngine(hwdec: String = OpenPrefs.HWDEC_AUTO) : PlaybackEngine {
 
     init {
         MpvNatives.prepare()
-        player = MpvMediampPlayer(Unit, SupervisorJob() + Dispatchers.Default, configureOptions = { h ->
+        val configure: (MPVHandle) -> Unit = { h ->
             h.option("hwdec", hwdec)
+            if (audioOnly) {
+                h.option("vid", "no")
+                h.option("vo", "null")
+            }
             // A hardware decoder that starts and then fails on a frame drops to software rather
             // than leaving a frozen picture (mpv's default is a count; "yes" is any failure).
             h.option("hwdec-software-fallback", "yes")
@@ -157,13 +169,20 @@ class MpvPlaybackEngine(hwdec: String = OpenPrefs.HWDEC_AUTO) : PlaybackEngine {
             h.option("demuxer-max-bytes", "${demuxerMaxMiB()}MiB")
             h.option("demuxer-max-back-bytes", "${BACK_CACHE_MIB}MiB")
             h.option("cache-pause-wait", "1")
-        })
+        }
+        val context = SupervisorJob() + Dispatchers.Default
+        // The desktop video subclass waits for a Skia surface before loading any media.
+        // Audio uses the shared JVM implementation directly, with no render context required.
+        nativePlayer = if (audioDispatcher != null) object : JvmMpvMediampPlayer(
+            Unit, context, mainDispatcher = audioDispatcher, configureOptions = configure
+        ) {}
+        else MpvMediampPlayer(Unit, context, configureOptions = configure)
         watch()
     }
 
     private fun watch() {
         scope.launch {
-            player.state.collect { s ->
+            nativePlayer.state.collect { s ->
                 _state.update { it.copy(playing = s.playWhenReady, buffering = s.isBuffering || it.seekPending) }
             }
         }
@@ -173,7 +192,7 @@ class MpvPlaybackEngine(hwdec: String = OpenPrefs.HWDEC_AUTO) : PlaybackEngine {
             // it now, which is all the clock and the bar can show; [poll] brings the last one in
             // once the picture stops, so a paused position is exact.
             var lastAt = 0L
-            player.currentPositionMillis.collect { ms ->
+            nativePlayer.currentPositionMillis.collect { ms ->
                 if (seekTarget != null) return@collect
                 val now = System.currentTimeMillis()
                 if (now - lastAt < POSITION_EVERY_MS) return@collect
@@ -182,7 +201,7 @@ class MpvPlaybackEngine(hwdec: String = OpenPrefs.HWDEC_AUTO) : PlaybackEngine {
             }
         }
         scope.launch {
-            player.mediaProperties.collect { p ->
+            nativePlayer.mediaProperties.collect { p ->
                 if (p == null) return@collect
                 _state.update {
                     it.copy(
@@ -194,7 +213,7 @@ class MpvPlaybackEngine(hwdec: String = OpenPrefs.HWDEC_AUTO) : PlaybackEngine {
             }
         }
         scope.launch {
-            player.events.collect { e ->
+            nativePlayer.events.collect { e ->
                 when (e) {
                     is PlaybackEvent.SeekCompleted -> landSeek(e.positionMillis)
                     is PlaybackEvent.MediaEnded -> _state.update { it.copy(ended = true, playing = false) }
@@ -229,8 +248,8 @@ class MpvPlaybackEngine(hwdec: String = OpenPrefs.HWDEC_AUTO) : PlaybackEngine {
             landSeek(null)
         }
         // The position the throttle in [watch] may have left behind, once the picture has stopped.
-        val stillAt = if (seekTarget == null && !player.state.value.playWhenReady && !_state.value.ended) {
-            player.currentPositionMillis.value.takeIf { it > 0 }
+        val stillAt = if (seekTarget == null && !nativePlayer.state.value.playWhenReady && !_state.value.ended) {
+            nativePlayer.currentPositionMillis.value.takeIf { it > 0 }
         } else {
             null
         }
@@ -239,7 +258,7 @@ class MpvPlaybackEngine(hwdec: String = OpenPrefs.HWDEC_AUTO) : PlaybackEngine {
                 positionMs = stillAt ?: it.positionMs,
                 bufferedMs = cacheEnd?.let { s -> (s * 1000).toLong() } ?: it.bufferedMs,
                 durationMs = duration?.takeIf { d -> d > 0 }?.let { d -> (d * 1000).toLong() } ?: it.durationMs,
-                buffering = pausedForCache == true || it.seekPending || player.state.value.isBuffering,
+                buffering = pausedForCache == true || it.seekPending || nativePlayer.state.value.isBuffering,
                 volume = h.double("volume")?.let { v -> (v / volumeScale()).roundToInt() } ?: it.volume,
                 muted = h.bool("mute") ?: it.muted,
                 speed = h.double("speed")?.toFloat() ?: it.speed,
@@ -272,7 +291,7 @@ class MpvPlaybackEngine(hwdec: String = OpenPrefs.HWDEC_AUTO) : PlaybackEngine {
             it.copy(
                 seekPending = false,
                 buffering = false,
-                positionMs = at ?: player.currentPositionMillis.value,
+                positionMs = at ?: nativePlayer.currentPositionMillis.value,
             )
         }
     }
@@ -420,7 +439,7 @@ class MpvPlaybackEngine(hwdec: String = OpenPrefs.HWDEC_AUTO) : PlaybackEngine {
         setAbLoop(null)
         try {
             withContext(Dispatchers.IO) {
-                player.setMediaData(data, playWhenReady = true, startPositionMillis = startAtMs)
+                nativePlayer.setMediaData(data, playWhenReady = true, startPositionMillis = startAtMs)
             }
             pickSubtitles(h, prefs.subtitles)
             prefs.resume?.let { restoreTracks(h, it) }
@@ -492,19 +511,19 @@ class MpvPlaybackEngine(hwdec: String = OpenPrefs.HWDEC_AUTO) : PlaybackEngine {
     override fun play() {
         if (_state.value.ended) seekToExact(0)
         _state.update { it.copy(playing = true, ended = false) }
-        onEdt { player.play() }
+        onEdt { nativePlayer.play() }
     }
 
     override fun pause() {
         _state.update { it.copy(playing = false) }
-        onEdt { player.pause() }
+        onEdt { nativePlayer.pause() }
     }
 
     override fun stop() {
         // mediamp puts its position back to zero on the way out; the state keeps where it was.
         seekTarget = null
         _state.update { it.copy(playing = false, opened = false, buffering = false, seekPending = false) }
-        onEdt { player.stopPlayback() }
+        onEdt { nativePlayer.stopPlayback() }
     }
 
     override fun togglePlay() = if (_state.value.playing) pause() else play()
@@ -540,7 +559,7 @@ class MpvPlaybackEngine(hwdec: String = OpenPrefs.HWDEC_AUTO) : PlaybackEngine {
         _state.update { it.copy(positionMs = target, seekPending = true, buffering = true, ended = false) }
         // After the end mediamp's own seek, which also takes it out of its ended state.
         if (exact || ended) {
-            onEdt { player.seekTo(target) }
+            onEdt { nativePlayer.seekTo(target) }
             return
         }
         onEdt {
@@ -551,7 +570,7 @@ class MpvPlaybackEngine(hwdec: String = OpenPrefs.HWDEC_AUTO) : PlaybackEngine {
                     handle.command("seek", seconds(target), "absolute+keyframes")
                 }
             }.getOrDefault(false)
-            if (sent) followKeyframeSeek(generation) else player.seekTo(target)
+            if (sent) followKeyframeSeek(generation) else nativePlayer.seekTo(target)
         }
     }
 
@@ -902,7 +921,7 @@ class MpvPlaybackEngine(hwdec: String = OpenPrefs.HWDEC_AUTO) : PlaybackEngine {
      */
     override suspend fun screenshot(file: java.io.File, withSubtitles: Boolean): Boolean {
         if (!_state.value.opened) return false
-        val shots = player.features[Screenshots] ?: return false
+        val shots = nativePlayer.features[Screenshots] ?: return false
         file.parentFile?.mkdirs()
         val h = handle
         val hideSubs = !withSubtitles && h.bool("sub-visibility") == true
@@ -985,7 +1004,7 @@ class MpvPlaybackEngine(hwdec: String = OpenPrefs.HWDEC_AUTO) : PlaybackEngine {
 
     override suspend fun previewFrame(positionMs: Long, width: Int, height: Int): androidx.compose.ui.graphics.ImageBitmap? {
         if (closed || !_state.value.opened) return null
-        val preview = runCatching { player.features[org.openani.mediamp.features.FramePreview] }.getOrNull() ?: return null
+        val preview = runCatching { nativePlayer.features[org.openani.mediamp.features.FramePreview] }.getOrNull() ?: return null
         val frame = previewLock.withLock {
             PreviewReads.active.incrementAndGet()
             try {
@@ -1012,12 +1031,21 @@ class MpvPlaybackEngine(hwdec: String = OpenPrefs.HWDEC_AUTO) : PlaybackEngine {
         if (closed) return
         closed = true
         scope.cancel()
-        runCatching { player.close() }
+        val dispatcher = audioDispatcher
+        if (dispatcher == null) runCatching { nativePlayer.close() }
+        else dispatcher.executor.execute {
+            runCatching { nativePlayer.close() }
+            dispatcher.close()
+        }
     }
 
     private fun onEdt(block: () -> Unit) {
         if (closed) return
-        if (SwingUtilities.isEventDispatchThread()) block() else SwingUtilities.invokeLater { if (!closed) block() }
+        val dispatcher = audioDispatcher
+        if (dispatcher != null) {
+            scope.launch(dispatcher) { if (!closed) block() }
+        } else if (SwingUtilities.isEventDispatchThread()) block()
+        else SwingUtilities.invokeLater { if (!closed) block() }
     }
 
     private companion object {

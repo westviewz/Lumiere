@@ -2,6 +2,23 @@
 
 All notable changes to Lumiere are documented in this file.
 
+## [1.5.0] - 2026-12-20
+
+### Music mode
+- Switch between the video library and the dedicated Music experience.
+- Browse Telegram music sources, songs, albums, artists, playlists, and language, year, mood and genre collections.
+- Indexed search designed for large libraries, with improved title and metadata matching.
+- Queue, shuffle, repeat, listening history, offline downloads, artwork and synchronized lyrics when available.
+- Lyrics follow playback below the artwork and can be opened in an expanded view.
+- Optional Gemini API key for music recommendations. Android includes a dedicated recommendations section and resumable library analysis that identifies language, genre, mood, year and soundtrack from song metadata. An analyzed songs view exposes the results.
+- Gemini requests use song metadata and listening taste rather than personal account details.
+- Android automatically refreshes selected sources and supports optional cross-device sync of sources, playlists and listening history via Telegram Saved Messages.
+- Android Music settings show artwork and lyrics cache sizes and require confirmation before clearing.
+- Improved playback controls, compact shuffle controls and prevention of incorrect Telegram profile artwork appearing on songs.
+
+### Windows source target
+- Dedicated Music mode, library browsing, indexed search, playback queue, offline listening, lyrics and Gemini recommendations through the desktop app.
+
 ## [1.4.7] - 2026-12-13
 
 ### Fixes

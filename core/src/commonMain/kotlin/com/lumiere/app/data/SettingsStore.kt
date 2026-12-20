@@ -200,6 +200,13 @@ private val UI_SCALE = stringPreferencesKey("ui_scale")
 private val UI_SCALE_TENTATIVE = stringPreferencesKey("ui_scale_tentative")
 private val VIDEO_SCALE = stringPreferencesKey("video_scale")
 
+/** Which experience the app opens in: Video or Music. */
+private val APP_MODE = stringPreferencesKey("app_mode")
+private val MUSIC_CLOUD_SYNC = booleanPreferencesKey("music_cloud_sync")
+private val MUSIC_AUTO_SYNC = booleanPreferencesKey("music_auto_sync")
+private val MUSIC_LOOKUP_ARTWORK = booleanPreferencesKey("music_lookup_artwork")
+private val MUSIC_LOOKUP_LYRICS = booleanPreferencesKey("music_lookup_lyrics")
+
 /** The last few searches inside a chat, one per line, newest first. See [RecentSearches]. */
 private val RECENT_SEARCHES = stringPreferencesKey("recent_searches")
 
@@ -3039,6 +3046,37 @@ class SettingsStore(private val prefs: DataStore<Preferences>) : AllowedChatsSou
             settleLegacyBlack(it)
             it[PURE_BLACK] = value
         }
+    }
+
+    /** The interface mode: Video (default) or Music. */
+    val appMode: Flow<AppMode> = read { AppMode.from(it[APP_MODE]) }
+
+    suspend fun setAppMode(value: AppMode) {
+        prefs.edit { it[APP_MODE] = value.name }
+    }
+
+    /** Automatic MusicBrainz / Cover Art Archive artwork lookup in Music Mode. */
+    val musicCloudSync: Flow<Boolean> = read { it[MUSIC_CLOUD_SYNC] ?: false }
+
+    suspend fun musicCloudSyncNow(): Boolean = prefs.data.first()[MUSIC_CLOUD_SYNC] ?: false
+
+    suspend fun setMusicCloudSync(value: Boolean) { prefs.edit { it[MUSIC_CLOUD_SYNC] = value } }
+
+    val musicAutoSync: Flow<Boolean> = read { it[MUSIC_AUTO_SYNC] ?: true }
+
+    suspend fun setMusicAutoSync(value: Boolean) { prefs.edit { it[MUSIC_AUTO_SYNC] = value } }
+
+    val musicLookupArtwork: Flow<Boolean> = read { it[MUSIC_LOOKUP_ARTWORK] ?: true }
+
+    suspend fun setMusicLookupArtwork(value: Boolean) {
+        prefs.edit { it[MUSIC_LOOKUP_ARTWORK] = value }
+    }
+
+    /** Automatic LRCLIB lyrics lookup in Music Mode. */
+    val musicLookupLyrics: Flow<Boolean> = read { it[MUSIC_LOOKUP_LYRICS] ?: true }
+
+    suspend fun setMusicLookupLyrics(value: Boolean) {
+        prefs.edit { it[MUSIC_LOOKUP_LYRICS] = value }
     }
 
     /** The accent colour; see [Accent]. Telegram blue until one is picked. */

@@ -175,6 +175,16 @@ internal fun barHighlightIndex(current: TouchDestination?): Int? = current?.slot
  * the bar is on. Built once, by whatever hosts the bar ([TouchNavHost]).
  */
 @Immutable
+internal data class MusicAccountMenuSpec(
+    val activeSourcesCount: Int,
+    val playlistCount: Int,
+    val offlineCount: Int,
+    val onChooseChats: () -> Unit,
+    val onPlaylists: () -> Unit,
+    val onOfflineMusic: () -> Unit,
+    val onMusicSettings: () -> Unit,
+)
+
 internal class TouchNav(
     val account: Account?,
     val favoriteCount: Int,
@@ -232,6 +242,8 @@ internal class TouchNav(
     val syncNote: String? = null,
     /** The row's press: Settings on the page of the sync switch. */
     val onSyncNote: (() -> Unit)? = null,
+    /** Music Mode account sheet shortcuts & stats; null in Video Mode. */
+    val musicMenu: MusicAccountMenuSpec? = null,
 )
 
 /**
@@ -258,6 +270,8 @@ internal class TouchPageSpec(
      * it, and the account menu shows its Refresh row only while it is set.
      */
     val refresh: (() -> Unit)? = null,
+    /** False when a mode root hides the floating navigation bar while keeping the account button. */
+    val showBar: Boolean = true,
 )
 
 /**
@@ -415,10 +429,10 @@ internal fun TouchNavHost(
         // bar as a rail down the start edge, as Material's adaptive layout asks: a bar across the
         // foot of a short, wide window takes height the page needs.
         val rail = maxWidth >= RAIL_FROM
-        val barShown = spec != null && !spec.hidden && (rail || ((bar.shown || talkBack) && !keyboard))
+        val barShown = spec != null && !spec.hidden && spec.showBar && (rail || ((bar.shown || talkBack) && !keyboard))
         // What the bar keeps, measured from the bottom of the window, with the pill of the page's
         // own buttons over it when there is one. A rail keeps nothing at the foot but that pill.
-        val room = if (spec == null) 0.dp else navigationBar + touchShellClearance(withActions = spec.actions != null, rail = rail)
+        val room = if (spec == null || !spec.showBar) 0.dp else navigationBar + touchShellClearance(withActions = spec.actions != null, rail = rail)
         // And the room a rail keeps at the start, which the page is laid out beside. A page with
         // no bar (a chat, Settings) has the whole width; the change eases rather than jumps.
         val safe = WindowInsets.safeDrawing
@@ -426,7 +440,7 @@ internal fun TouchNavHost(
             (if (direction == LayoutDirection.Ltr) safe.getLeft(this, direction) else safe.getRight(this, direction)).toDp()
         }
         val railRoom by animateDpAsState(
-            targetValue = if (rail && spec != null) railInset + RAIL_MARGIN + RAIL_WIDTH else 0.dp,
+            targetValue = if (rail && spec != null && spec.showBar) railInset + RAIL_MARGIN + RAIL_WIDTH else 0.dp,
             animationSpec = Motion.standard(if (reduced) 0 else Motion.Normal),
             label = "railRoom",
         )
@@ -592,6 +606,7 @@ internal fun TouchNavHost(
                     onSwitchProfile = (nav.onSwitchProfile ?: nav.onSwitchOrAdd)?.let { switch -> { chrome.youOpen = false; switch() } },
                     onSwitchOrAdd = (nav.onSwitchOrAdd ?: nav.onSwitchProfile)?.let { act -> { chrome.youOpen = false; act() } },
                     onSignOut = nav.onSignOut?.let { act -> { chrome.youOpen = false; act() } },
+                    musicMenu = nav.musicMenu,
                 )
             }
         }
@@ -1488,6 +1503,7 @@ private fun AccountMenu(
     /** Add account (one profile) or the picker with its Add tile (several); null hides the row. */
     onSwitchOrAdd: (() -> Unit)?,
     onSignOut: (() -> Unit)? = null,
+    musicMenu: MusicAccountMenuSpec? = null,
 ) {
     val s = LocalStrings.current
     val name = accountName(account, profile)
@@ -1527,6 +1543,7 @@ private fun AccountMenu(
             onSwitchOrAdd = onSwitchOrAdd,
             onSignOut = onSignOut,
             onDismiss = onDismiss,
+            musicMenu = musicMenu,
         )
     }
     val escape: Modifier = Modifier.onPreviewKeyEvent { event ->
@@ -1650,6 +1667,7 @@ internal fun AccountMenuContent(
     onAddAccount: (() -> Unit)? = null,
     onSignOut: (() -> Unit)? = null,
     onDismiss: (() -> Unit)? = null,
+    musicMenu: MusicAccountMenuSpec? = null,
 ) {
     val s = LocalStrings.current
     val addAction = onAddAccount ?: onSwitchOrAdd
@@ -1673,24 +1691,52 @@ internal fun AccountMenuContent(
             onDismiss = onDismiss,
         )
         Spacer(Modifier.height(8.dp))
-        AccountLibraryCards(
-            starred = favoriteCount,
-            watching = watchingCount,
-            watched = watchedCount,
-            watchLater = watchLaterCount,
-            onFavourites = onFavourites,
-            onHistory = onHistory,
-            onWatchLater = onWatchLater,
-            firstFocus = first,
-        )
+        if (musicMenu != null) {
+            MusicAccountLibraryCards(
+                activeSourcesCount = musicMenu.activeSourcesCount,
+                playlistCount = musicMenu.playlistCount,
+                offlineCount = musicMenu.offlineCount,
+                onChooseChats = { onDismiss?.invoke(); musicMenu.onChooseChats() },
+                onPlaylists = { onDismiss?.invoke(); musicMenu.onPlaylists() },
+                onOfflineMusic = { onDismiss?.invoke(); musicMenu.onOfflineMusic() },
+                firstFocus = first,
+            )
+        } else {
+            AccountLibraryCards(
+                starred = favoriteCount,
+                watching = watchingCount,
+                watched = watchedCount,
+                watchLater = watchLaterCount,
+                onFavourites = onFavourites,
+                onHistory = onHistory,
+                onWatchLater = onWatchLater,
+                firstFocus = first,
+            )
+        }
         Spacer(Modifier.height(10.dp))
         MenuSectionCard {
-            AccountMenuRow(
-                icon = TmIcons.Settings,
-                label = s.navSettings,
-                detail = s.navSettingsDetail,
-                onClick = onSettings,
-            )
+            if (musicMenu != null) {
+                AccountMenuRow(
+                    icon = TmIcons.MusicMode,
+                    label = s.musicSettingsTitle,
+                    detail = s.musicSettingsSubtitle,
+                    onClick = { onDismiss?.invoke(); musicMenu.onMusicSettings() },
+                )
+                MenuSectionDivider()
+                AccountMenuRow(
+                    icon = TmIcons.Settings,
+                    label = s.musicSettingsGeneralApp,
+                    detail = s.musicSettingsGeneralAppSummary,
+                    onClick = onSettings,
+                )
+            } else {
+                AccountMenuRow(
+                    icon = TmIcons.Settings,
+                    label = s.navSettings,
+                    detail = s.navSettingsDetail,
+                    onClick = onSettings,
+                )
+            }
             if (addAction != null) {
                 MenuSectionDivider()
                 AccountMenuRow(
@@ -1871,6 +1917,74 @@ private fun AccountLibraryCards(
             tag = "watch-later",
             modifier = each,
             onClick = onWatchLater,
+        )
+    }
+    if (stacked) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp)
+                .testTag(com.lumiere.app.ui.components.LIBRARY_TILES_TAG),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) { cards(Modifier.fillMaxWidth()) }
+    } else {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp)
+                .height(IntrinsicSize.Min)
+                .testTag(com.lumiere.app.ui.components.LIBRARY_TILES_TAG),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) { cards(Modifier.weight(1f).fillMaxHeight()) }
+    }
+}
+
+@Composable
+private fun MusicAccountLibraryCards(
+    activeSourcesCount: Int,
+    playlistCount: Int,
+    offlineCount: Int,
+    onChooseChats: () -> Unit,
+    onPlaylists: () -> Unit,
+    onOfflineMusic: () -> Unit,
+    firstFocus: androidx.compose.ui.focus.FocusRequester,
+) {
+    val s = LocalStrings.current
+    val number = s.formatter
+    val stacked = LocalDensity.current.fontScale > 1.5f
+    val sourcesNotes = listOf(
+        if (activeSourcesCount > 0) s.musicTileActiveSources(count = activeSourcesCount) else s.musicTileSourcesNone,
+    )
+    val playlistNotes = listOf(
+        if (playlistCount > 0) s.musicTilePlaylists(count = playlistCount) else s.musicTilePlaylistsNone,
+    )
+    val offlineNotes = listOf(
+        if (offlineCount > 0) s.musicTileOfflineSaved(count = offlineCount) else s.musicTileOfflineNone,
+    )
+    val cards: @Composable (Modifier) -> Unit = { each ->
+        LibraryCard(
+            icon = TmIcons.Channel,
+            label = s.musicNavChooseChats,
+            notes = sourcesNotes,
+            tag = "music-sources",
+            modifier = each.focusRequester(firstFocus),
+            onClick = onChooseChats,
+        )
+        LibraryCard(
+            icon = TmIcons.List,
+            label = s.musicNavPlaylists,
+            notes = playlistNotes,
+            tag = "music-playlists",
+            modifier = each,
+            onClick = onPlaylists,
+        )
+        LibraryCard(
+            icon = TmIcons.Download,
+            label = s.musicNavOffline,
+            notes = offlineNotes,
+            tag = "music-offline",
+            modifier = each,
+            onClick = onOfflineMusic,
         )
     }
     if (stacked) {

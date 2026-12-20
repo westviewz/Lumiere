@@ -64,6 +64,7 @@ class App : Application() {
             this, AndroidLogSink, BuildConfig.BUILD_TYPE, BuildConfig.VERSION_NAME,
             SettingsStore(this).detailedLogs, backgroundScope,
         )
+        com.lumiere.app.data.AppLog.installCrashHandler(this)
         if (safe) Logger.w("tm-safe", "Safe mode: the last two runs crashed soon after opening, so Home and the background loading are off for this run")
         // A run that stays up this long ends a loop: the next start is an ordinary one.
         backgroundScope.launch {
@@ -228,6 +229,7 @@ class App : Application() {
         // order of magnitude apart, and one fixed figure is wrong for both.
         val memory = (getSystemService(ACTIVITY_SERVICE) as android.app.ActivityManager).memoryClass
         Thumbnails.sizeFor(memory)
+        com.lumiere.app.ui.music.MusicArtworkBitmapMemory.sizeFor(memory)
         // Posters and overviews: the build's TMDB key, the switches in private files, the answers
         // and pictures under the app's cache. Off until the viewer turns it on in Settings.
         // Home as it was last built, read now so its first frame finds it in memory (HomeCache).
@@ -241,12 +243,14 @@ class App : Application() {
         SettingsStore(this)
         com.lumiere.app.data.WatchedStore(this)
         com.lumiere.app.data.BookmarkStore(this)
+        com.lumiere.app.player.MusicRuntime.registerStores(this)
         com.lumiere.app.data.Accounts.storesRegistered()
         // A profile's PIN (HX88): locked again on a switch, the app lock and a long absence, and
         // then its cards come off the TV's home screen, so nothing of it shows outside the app.
         com.lumiere.app.data.ProfileUnlock.install()
         // Every notification and the cast's media session follow the open profile's lock (HX88).
         com.lumiere.app.data.ProfileNotifications.follow(this, backgroundScope)
+        com.lumiere.app.player.MusicRuntime.followPrivacy(this, backgroundScope)
         // Its first value too: a cold start with the profile already locked (the process was
         // killed) clears what an earlier run left on the launcher.
         // The launcher's last chat shortcut follows the same lock (WP-42): off the moment anything hides it.
@@ -380,6 +384,7 @@ class App : Application() {
         // what is on screen stays, and the rest is asked again when next needed.
         val lowEnd = com.lumiere.app.data.LowEndProbe.isLowEnd(this)
         Thumbnails.trim(level, lowEnd)
+        com.lumiere.app.ui.music.MusicArtworkBitmapMemory.trim(level, lowEnd)
         if (com.lumiere.app.data.MemoryTrim.of(level, lowEnd).dropIdleQueries) {
             runCatching {
                 com.lumiere.app.data.PageQueries.cache.dropIdle(com.lumiere.app.data.MemoryTrim.IDLE_QUERY_MS)

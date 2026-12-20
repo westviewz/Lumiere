@@ -78,8 +78,9 @@ class WhatsNewTest {
     }
 
     @Test
-    fun `every form gets headed lines of its own and none for a key it does not have`() {
-        for (form in ReleaseHighlights.Form.entries) {
+    fun `release highlights describe the music features available on each platform`() {
+        assertEquals("1.5.0", WhatsNew.VERSION)
+        for (form in listOf(ReleaseHighlights.Form.Phone, ReleaseHighlights.Form.Tv, ReleaseHighlights.Form.Desktop)) {
             val sections = ReleaseHighlights.sectionsFor(form)
             assertTrue("$form", sections.size in 2..4)
             assertTrue("$form", sections.all { it.title.isNotBlank() && !it.title.startsWith("whatsnew.") && it.lines.isNotEmpty() })
@@ -87,23 +88,13 @@ class WhatsNewTest {
             assertTrue("$form has ${lines.size}", lines.size in 5..14)
             assertEquals("$form repeats a line", lines.size, lines.toSet().size)
             assertTrue(lines.all { it.isNotBlank() && !it.startsWith("whatsnew.") })
+            assertTrue(lines.any { "Indexed song search" in it })
+            assertTrue(lines.any { "Gemini API key" in it })
+            assertEquals(form != ReleaseHighlights.Form.Desktop, lines.any { "analyzed songs view" in it })
+            assertEquals(form != ReleaseHighlights.Form.Desktop, lines.any { "cross-device sync" in it })
         }
-        val tv = ReleaseHighlights.highlightsFor(ReleaseHighlights.Form.Tv).toSet()
-        val phone = ReleaseHighlights.highlightsFor(ReleaseHighlights.Form.Phone).toSet()
-        val desktop = ReleaseHighlights.highlightsFor(ReleaseHighlights.Form.Desktop).toSet()
-        val web = ReleaseHighlights.highlightsFor(ReleaseHighlights.Form.Web).toSet()
-        // The remote's lines only on a TV, the touch lines never there.
-        for (other in listOf(phone, desktop, web)) {
-            assertTrue(other.none { "Page and Channel" in it || "CC key" in it || "OK or Menu" in it })
-        }
-        assertTrue(tv.any { "Page and Channel" in it } && tv.any { "CC key" in it })
-        assertTrue(tv.none { "floating bottom bar" in it || "keyboard shortcuts" in it || "browser" in it })
-        assertTrue(desktop.any { "keyboard shortcuts" in it } && web.any { "browser" in it } && phone.any { "floating bottom bar" in it })
-        // The web is not told about the desktop window, nor the desktop about the browser.
-        assertTrue(web.none { "Quitting" in it || "Force software" in it })
-        assertTrue(desktop.none { "browser" in it })
-        assertTrue(tv.any { "OK or Menu" in it })
-        assertTrue(listOf(tv, phone, desktop, web).all { set -> set.any { "Home carousel" in it } })
+        assertTrue(ReleaseHighlights.sectionsFor(ReleaseHighlights.Form.Web).isEmpty())
+        assertTrue(WhatsNew.onLaunch("1.4.7", "1.5.0").show)
     }
 
     @Test

@@ -35,7 +35,14 @@ object LogReport {
         val codec = LastVideoCodec.read(DiagnosticFiles.codecFile(app))
         val decoders = DecoderReport.lines(DecoderLister.read(listOfNotNull(codec) + DecoderLister.COMMON), codec)
         val parts = LogBundle.Parts(
-            crash = guarded("crash") { CrashReports.logLines() },
+            crash = guarded("crash") {
+                val reported = CrashReports.logLines()
+                if (reported.any { it.contains("Crash from") || it.contains("\tat ") }) {
+                    reported
+                } else {
+                    reported + AppLog.crashLines(app)
+                }
+            },
             device = guarded("device") { deviceLines(app) },
             decoders = decoders,
             sessions = guarded("sessions") { sessionBlocks(File(app.filesDir, TraceFile.NAME)) },

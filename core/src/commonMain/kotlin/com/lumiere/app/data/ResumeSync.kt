@@ -537,7 +537,7 @@ object ResumeSync {
         class Failed(val reason: String) : Download
     }
 
-    private suspend fun download(td: TdlClient, message: Message): Download =
+    internal suspend fun download(td: TdlClient, message: Message): Download =
         SyncFileDownloader.download(
             client = object : SyncFileClient {
                 override val fileUpdates get() = td.fileUpdates
@@ -750,7 +750,7 @@ object ResumeSync {
      * [call], with a FLOOD_WAIT waited out by this call alone, up to [MAX_FLOOD_WAIT_S] and
      * [TRIES] times; any other answer, or a longer wait, is handed back as it came.
      */
-    private suspend fun <T> waited(call: suspend () -> TdlResult<T>): TdlResult<T> {
+    internal suspend fun <T> waited(call: suspend () -> TdlResult<T>): TdlResult<T> {
         // Each call of a run: only while its profile is open (HX88), checked before every try.
         OwnedSessions.ensure()
         return waitingOutFlood(TRIES, MAX_FLOOD_WAIT_S, { result -> (result as? TdlResult.Failure)?.let { Failures.floodWaitSeconds(it.message) } }) {

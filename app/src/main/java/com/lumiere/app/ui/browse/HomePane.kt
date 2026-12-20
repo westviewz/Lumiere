@@ -1852,11 +1852,16 @@ private val BRAND_ROOM = BRAND_TOP + 32.dp + 4.dp
 /** The mark and "TMPlayer" at the top of a phone's Home, in the colours for art over the carousel. */
 @Composable
 internal fun PhoneHomeBrand(modifier: Modifier, onArt: Boolean, fade: () -> Float = { 1f }) {
-    com.lumiere.app.ui.components.BrandLockup(
-        modifier.graphicsLayer { alpha = fade() },
-        layout = com.lumiere.app.ui.components.BrandLayout.Row,
-        color = if (onArt) Tone.onArt else Tone.text,
-    )
+    val modeController = LocalAppModeController.current
+    if (modeController != null) {
+        PhoneBrandModeHeader(modifier = modifier, onArt = onArt, controller = modeController, fade = fade)
+    } else {
+        com.lumiere.app.ui.components.BrandLockup(
+            modifier.graphicsLayer { alpha = fade() },
+            layout = com.lumiere.app.ui.components.BrandLayout.Row,
+            color = if (onArt) Tone.onArt else Tone.text,
+        )
+    }
 }
 
 /** How long after its work ends Home still puts the page back where the viewer left it. */

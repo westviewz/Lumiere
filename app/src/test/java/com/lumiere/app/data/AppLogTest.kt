@@ -118,4 +118,19 @@ class AppLogTest {
         val sink = AppLogSink(Recording(), writer, { true }, { 0L }) { RotatingLog(PlainLogFiles(temp())) }
         sink.w("T", "x", null)
     }
+
+    @Test
+    fun `fatal crash trace is written synchronously and read back safely`() {
+        val crashFile = File(temp(), "logs/last-crash.txt")
+        val error = IllegalStateException("Audio album failure").apply {
+            initCause(OutOfMemoryError("bitmap alloc"))
+        }
+        AppLog.recordFatalCrash(crashFile, threadName = "main", error = error, atMs = 1_700_000_000_000L)
+        val lines = AppLog.readCrashLines(crashFile)
+        assertTrue(lines.isNotEmpty())
+        assertTrue(lines.first().startsWith("Uncaught crash at "))
+        assertTrue(lines.first().contains("thread main"))
+        assertTrue(lines.any { it.contains("IllegalStateException") })
+        assertTrue(lines.any { it.contains("OutOfMemoryError") })
+    }
 }

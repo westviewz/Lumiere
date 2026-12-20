@@ -4,6 +4,7 @@ import com.lumiere.app.data.Failures
 import com.lumiere.app.data.LocalFileAvailability
 import com.lumiere.app.data.LocalFilePolicy
 import com.lumiere.app.data.OfflineDownloads
+import com.lumiere.app.music.MusicCacheProtection
 import com.lumiere.app.data.errorMessage
 import com.lumiere.app.data.valueOrNull
 import com.lumiere.app.platform.Logger
@@ -427,7 +428,7 @@ class TdByteWindow(private val td: TdlClient) {
                 Logger.i(TAG, "No bytes at $target of file $fileId; asking again from $from ($nudges)")
                 // A download the viewer asked to keep shares this file in TDLib; it is not ours to
                 // cancel, and the fresh request below moves it just the same.
-                if (!OfflineDownloads.isDownloading(fileId)) {
+                if (!OfflineDownloads.isDownloading(fileId) && !MusicCacheProtection.isDownloading(fileId)) {
                     td.cancelDownloadFile(fileId, onlyIfPending = false)
                 }
                 requestDownloadFrom(from)
@@ -508,7 +509,7 @@ class TdByteWindow(private val td: TdlClient) {
     suspend fun askAgainFrom(target: Long) {
         if (completed) return
         Logger.i(TAG, "Asking again for file $fileId from $target after a stall")
-        if (!OfflineDownloads.isDownloading(fileId)) {
+        if (!OfflineDownloads.isDownloading(fileId) && !MusicCacheProtection.isDownloading(fileId)) {
             td.cancelDownloadFile(fileId, onlyIfPending = false)
         }
         requestDownloadFrom(target)

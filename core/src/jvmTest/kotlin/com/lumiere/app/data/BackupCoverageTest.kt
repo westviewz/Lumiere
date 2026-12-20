@@ -103,6 +103,10 @@ class BackupCoverageTest {
         // USB drive, by its mount point), which means nothing on another one. A restore keeps
         // using the default, internal folder until asked again, rather than carry a stale path.
         "download_root", "download_root_pending",
+        // Whether this device was left in Video or Music mode and local Music lookup toggles stay per device.
+        "app_mode", "music_lookup_artwork", "music_lookup_lyrics",
+        // Music source scans and consent to upload music sync data are chosen on each device.
+        "music_auto_sync", "music_cloud_sync",
     )
 
     private val source = listOf(

@@ -1290,6 +1290,10 @@ object Td {
         runCatching { current?.logOut() }
     }
 
+    /** Optional platform hook invoked on [retryConnecting] to re-poll OS network capabilities immediately. */
+    @Volatile
+    var onRetryRecheckNetwork: (() -> Unit)? = null
+
     /**
      * Starts a new client when the sign in has been stuck on Connecting ([signInStalled]).
      *
@@ -1302,6 +1306,7 @@ object Td {
      * is kept and only its connections are reopened, by telling it the network type again.
      */
     suspend fun retryConnecting() {
+        runCatching { onRetryRecheckNetwork?.invoke() }
         _signInStalled.value = false
         _unreachable.value = false
         connectAttempt.value++
@@ -1388,11 +1393,12 @@ object Td {
     fun onNetworkChanged(facts: NetworkFacts) {
         val before = _network.value
         _network.value = facts
-        if (!facts.isSwitchFrom(before)) return
+        val newlyValidated = facts.hasNetwork && facts.internet && facts.validated && !before.validated && !_link.value.isUp
+        if (!facts.isSwitchFrom(before) && !newlyValidated) return
         // Another network: what the last one showed says nothing about this one.
         _lineEvidence.value = LineEvidence()
         val td = current ?: return
-        scope.launch { tellNetworkType(td) }
+        scope.launch { tellNetworkType(td, force = newlyValidated) }
     }
 
     /**

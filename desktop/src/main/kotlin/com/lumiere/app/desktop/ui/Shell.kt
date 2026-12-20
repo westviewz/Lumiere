@@ -181,6 +181,8 @@ fun DesktopShell(
                 // The QR code stays up for a moment after it is scanned, marked "Scanned".
                 val shownAuth = com.lumiere.app.ui.auth.rememberScanHold(auth)
                 val signedIn = shownAuth == AuthState.Ready
+                val appMode by state.settings.appMode.collectAsState(initial = com.lumiere.app.data.AppMode.Video)
+                val modeScope = rememberCoroutineScope()
                 // A sign in screen arms the setup that follows it (CP67, see Setup).
                 LaunchedEffect(auth) {
                     // First a session Telegram ended (HX23): unlike Sign out, the viewer chose
@@ -230,7 +232,13 @@ fun DesktopShell(
                 } else if (signedIn) {
                     // The setup after sign in sits over Browse (SetupOverlay), so the chat list
                     // loads under it and is where it was when the setup ends.
-                    Browse(state, player)
+                    if (appMode == com.lumiere.app.data.AppMode.Music) {
+                        com.lumiere.app.desktop.music.DesktopMusicScreen(state.settings) {
+                            modeScope.launch { state.settings.setAppMode(com.lumiere.app.data.AppMode.Video) }
+                        }
+                    } else {
+                        Browse(state, player)
+                    }
                 } else {
                     SignInScreen(shownAuth)
                     // Telegram ended the session (HX23): why the sign in is back.
@@ -261,7 +269,7 @@ fun DesktopShell(
                     kotlinx.coroutines.delay(com.lumiere.app.ui.browse.HomeFirstPaint.HOLD_MAX_MS)
                     homeHoldOver = true
                 }
-                val holdForHome = signedIn && !askOnOpen && !homeHoldOver && !com.lumiere.app.ui.browse.HomeFirstPaint.ready
+                val holdForHome = signedIn && appMode == com.lumiere.app.data.AppMode.Video && !askOnOpen && !homeHoldOver && !com.lumiere.app.ui.browse.HomeFirstPaint.ready
                 BrandLoaderHandOff(
                     label = if (auth == AuthState.Connecting || auth == AuthState.ChooseMethod) {
                         LocalStrings.current.signinConnecting

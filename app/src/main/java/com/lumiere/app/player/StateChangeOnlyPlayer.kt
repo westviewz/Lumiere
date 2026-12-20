@@ -42,6 +42,8 @@ open class StateChangeOnlyPlayer(player: Player) : ForwardingPlayer(player) {
         override fun onPlaybackSuppressionReasonChanged(playbackSuppressionReason: Int) = to.onPlaybackSuppressionReasonChanged(playbackSuppressionReason)
         override fun onIsPlayingChanged(isPlaying: Boolean) = to.onIsPlayingChanged(isPlaying)
         override fun onPlaybackParametersChanged(playbackParameters: androidx.media3.common.PlaybackParameters) = to.onPlaybackParametersChanged(playbackParameters)
+        override fun onRepeatModeChanged(repeatMode: Int) = to.onRepeatModeChanged(repeatMode)
+        override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) = to.onShuffleModeEnabledChanged(shuffleModeEnabled)
         override fun onPlayerError(error: androidx.media3.common.PlaybackException) = to.onPlayerError(error)
         override fun onPlayerErrorChanged(error: androidx.media3.common.PlaybackException?) = to.onPlayerErrorChanged(error)
         override fun onPositionDiscontinuity(

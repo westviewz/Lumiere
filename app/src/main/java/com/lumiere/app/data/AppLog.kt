@@ -29,6 +29,9 @@ import kotlin.concurrent.Volatile
 object AppLog {
 
     private const val DIR = "logs"
+    private const val LAST_CRASH = "last-crash.txt"
+    private const val MAX_CRASH_BYTES = 16 * 1024
+    private const val MAX_CRASH_LINES = 100
 
     @Volatile
     private var log: RotatingLog? = null
@@ -43,9 +46,62 @@ object AppLog {
 
     fun folder(context: Context): File = File(context.applicationContext.filesDir, DIR)
 
+    fun crashFile(context: Context): File = File(folder(context), LAST_CRASH)
+
     /** Sign-out and "Delete your data": the files go, and a line written after starts a fresh one. */
     fun forget(context: Context) {
         runCatching { get(context).clear() }
+        runCatching { crashFile(context).delete() }
+    }
+
+    /**
+     * Installs an uncaught-exception observer after [CrashReports.watch] so fatal Kotlin/Java
+     * crashes (including Music UI/playback threads) are persisted to [crashFile] for `Save logs`
+     * even in builds without a Sentry DSN. Never swallows or delays the crash handoff.
+     */
+    fun installCrashHandler(context: Context) {
+        val app = context.applicationContext
+        val previous = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, error ->
+            runCatching { recordFatalCrash(crashFile(app), thread.name, error) }
+            previous?.uncaughtException(thread, error)
+        }
+    }
+
+    /** Writes a bounded crash snapshot synchronously onto disk from a crashing thread. */
+    fun recordFatalCrash(
+        target: File,
+        threadName: String,
+        error: Throwable,
+        atMs: Long = System.currentTimeMillis(),
+    ) {
+        target.parentFile?.let { parent -> if (!parent.isDirectory) parent.mkdirs() }
+        val stamp = FileLogSink.stamp(atMs)
+        val traceLines = error.stackTraceToString().lineSequence().take(MAX_CRASH_LINES).toList()
+        val text = buildString {
+            appendLine("Uncaught crash at $stamp on thread $threadName")
+            for (line in traceLines) {
+                if (length + line.length + 1 > MAX_CRASH_BYTES) break
+                appendLine(line)
+            }
+        }
+        val tmp = File(target.parentFile, target.name + ".tmp")
+        tmp.writeText(text, Charsets.UTF_8)
+        if (!tmp.renameTo(target)) {
+            target.writeText(text, Charsets.UTF_8)
+            runCatching { tmp.delete() }
+        }
+    }
+
+    /** Returns persisted crash lines from the previous crashed run, or empty if none. */
+    fun crashLines(context: Context): List<String> = readCrashLines(crashFile(context))
+
+    fun readCrashLines(file: File): List<String> = if (file.isFile) {
+        runCatching {
+            file.readText(Charsets.UTF_8).lines().filter { it.isNotBlank() }.take(MAX_CRASH_LINES)
+        }.getOrDefault(emptyList())
+    } else {
+        emptyList()
     }
 
     /**

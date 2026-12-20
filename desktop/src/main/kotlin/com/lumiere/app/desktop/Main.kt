@@ -176,6 +176,7 @@ fun main(args: Array<String>) {
         // of a removed profile's folders may clear its keys and cache files from all of them.
         DesktopServices.watched
         DesktopServices.bookmarks
+        com.lumiere.app.desktop.music.DesktopMusicRuntime.register()
         com.lumiere.app.data.Accounts.storesRegistered()
         // A profile's PIN (HX88): locked again on a switch, the app lock and a long absence (the
         // window minimised or hidden for more than a minute, WindowPresence).

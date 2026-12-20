@@ -20,7 +20,7 @@ class BackStopsThePlayerTest {
         return if (here.exists()) here else File("app/$path")
     }
 
-    private fun text(path: String) = module(path).readText()
+    private fun text(path: String) = module(path).readText().replace("\r\n", "\n")
 
     @Test
     fun `the player opens in the caller's task and stays out of the way of Recents`() {

@@ -40,13 +40,19 @@ object NetworkMonitor : Connectivity {
     @Volatile
     private var started = false
 
+    @Volatile
+    private var appContext: Context? = null
+
     fun start(context: Context) {
+        val app = context.applicationContext
+        appContext = app
+        Td.onRetryRecheckNetwork = { appContext?.let(::recheck) }
         if (started) return
         synchronized(this) {
             if (started) return
             started = true
 
-            val manager = context.applicationContext
+            val manager = app
                 .getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
             val active = manager.activeNetwork
             val initial = active?.let(manager::getNetworkCapabilities)
@@ -58,6 +64,10 @@ object NetworkMonitor : Connectivity {
             }
             manager.registerDefaultNetworkCallback(
                 object : ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: Network) {
+                        recheck(app)
+                    }
+
                     override fun onCapabilitiesChanged(
                         network: Network,
                         capabilities: NetworkCapabilities,
@@ -73,6 +83,17 @@ object NetworkMonitor : Connectivity {
                 },
             )
         }
+    }
+
+    /** Re-queries active OS network capabilities immediately (e.g. on Retry tap or Activity resume). */
+    fun recheck(context: Context) {
+        val manager = runCatching {
+            context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        }.getOrNull() ?: return
+        val active = runCatching { manager.activeNetwork }.getOrNull()
+        val capabilities = active?.let { runCatching { manager.getNetworkCapabilities(it) }.getOrNull() }
+        publish(factsOf(active, capabilities))
+        _metered.value = meteredOf(capabilities)
     }
 
     /**

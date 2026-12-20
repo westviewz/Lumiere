@@ -20,7 +20,7 @@ import com.lumiere.app.i18n.L
 object ReleaseHighlights {
 
     /** The release the bundled highlights describe. */
-    const val VERSION = "1.4.0"
+    const val VERSION = "1.5.0"
 
     /** Where "Full changelog" and the Settings "Changelog" row go. */
     const val CHANGELOG = "https://github.com/westviewz/Lumiere/releases"
@@ -48,54 +48,39 @@ object ReleaseHighlights {
     /** One heading and the lines under it, for one form. */
     data class Section(val title: String, val lines: List<String>)
 
-    private val ALL: Set<Form> = Form.entries.toSet()
-    private val TV = setOf(Form.Tv)
-    private val NOT_WEB = setOf(Form.Tv, Form.Phone, Form.Desktop)
-    private val NOT_TV = setOf(Form.Phone, Form.Desktop, Form.Web)
-    private val PHONE = setOf(Form.Phone)
-    private val DESKTOP = setOf(Form.Desktop)
-    private val WEB = setOf(Form.Web)
+    private val ANDROID = setOf(Form.Phone, Form.Tv)
+    private val NATIVE = ANDROID + Form.Desktop
 
     private class Line(val forms: Set<Form>, val text: () -> String)
-
     private class Group(val title: () -> String, val lines: List<Line>)
 
     // Read at call time: the lines follow the language the catalog speaks.
     private val groups: List<Group>
         get() = listOf(
             Group(
-                { L.whatsnewSectionBrowse },
+                { L.whatsnewSectionMusic },
                 listOf(
-                    Line(ALL) { L.whatsnewLineHomeLayout },
-                    Line(PHONE) { L.whatsnewLineHomeChips },
-                    Line(NOT_TV) { L.whatsnewLineChatCards },
-                    Line(TV) { L.whatsnewLineTvLists },
+                    Line(NATIVE) { L.whatsnewLineMusicMode },
+                    Line(NATIVE) { L.whatsnewLineMusicLibrary },
+                    Line(NATIVE) { L.whatsnewLineMusicSearch },
+                    Line(NATIVE) { L.whatsnewLineMusicOffline },
                 ),
             ),
             Group(
-                { L.whatsnewSectionPlayer },
+                { L.whatsnewSectionMusicDiscovery },
                 listOf(
-                    Line(ALL) { L.whatsnewLinePlayerChrome },
-                    Line(TV) { L.whatsnewLineTvSeek },
-                    Line(NOT_WEB) { L.whatsnewLineSubtitles },
-                    Line(DESKTOP) { L.whatsnewLineDecoderDesktop },
-                ),
-            ),
-            Group(
-                { L.whatsnewSectionAccount },
-                listOf(
-                    Line(PHONE) { L.whatsnewLineNavPill },
-                    Line(ALL) { L.whatsnewLineDetailDesign },
-                    Line(TV) { L.whatsnewLineAccountTv },
-                    Line(DESKTOP) { L.whatsnewLineDesktopKeys },
-                    Line(WEB) { L.whatsnewLineWebSave },
+                    Line(NATIVE) { L.whatsnewLineMusicLyrics },
+                    Line(NATIVE) { L.whatsnewLineMusicGemini },
+                    Line(ANDROID) { L.whatsnewLineMusicAnalysis },
+                    Line(ANDROID) { L.whatsnewLineMusicPicks },
                 ),
             ),
             Group(
                 { L.whatsnewSectionSync },
                 listOf(
-                    Line(ALL) { L.whatsnewLineSync },
-                    Line(NOT_WEB) { L.whatsnewLineDeviceHint },
+                    Line(ANDROID) { L.whatsnewLineMusicSync },
+                    Line(ANDROID) { L.whatsnewLineMusicCache },
+                    Line(ANDROID) { L.whatsnewLineMusicPlayback },
                 ),
             ),
         )

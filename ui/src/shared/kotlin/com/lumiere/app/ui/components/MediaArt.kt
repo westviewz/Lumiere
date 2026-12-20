@@ -21,12 +21,17 @@ import kotlin.math.roundToInt
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import com.lumiere.app.data.NetworkStatus
 import com.lumiere.app.data.Td
 import com.lumiere.app.data.Thumbnails
 import com.lumiere.app.ui.theme.Motion
 import com.lumiere.app.ui.theme.Tone
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.withContext
 
 /**
@@ -55,6 +60,7 @@ fun MediaArt(
      * only its colour, number and chat initial rather than the same words twice.
      */
     showCoverTitle: Boolean = true,
+    onThumbnailMissing: (() -> Unit)? = null,
     fallback: (@Composable () -> Unit)? = null,
 ) {
     // Decoded off the composition thread. One ~40 px JPEG is nothing, but a grid row scrolling into
@@ -87,18 +93,32 @@ fun MediaArt(
         miniSource.bytes = bytes
         mini = Decoded(picture)
     }
-    // Retried when the connection comes back, but only a tile that still has no thumbnail collects
-    // [Td.connected]: TDLib on a stick flaps often, and twenty collectors would mean the effect
-    // restarting under every visible tile at once. A message with no thumbnail at all has nothing
-    // to wait for.
+    // Retried when both TDLib and connectivity come back, so coming back online repopulates art
+    // automatically without requiring a tap.
     LaunchedEffect(thumbnailFileId, promo) {
         if (thumbnailFileId <= 0 || promo) return@LaunchedEffect
         if (full == null) full = Thumbnails.full(thumbnailFileId)
         if (full != null) return@LaunchedEffect
-        Td.connected.collectLatest { connected ->
-            if (!connected || full != null) return@collectLatest
-            full = Thumbnails.full(thumbnailFileId)
+        var reportedMissing = false
+        val networkFlow = Thumbnails.connectivity?.status ?: flowOf(NetworkStatus.Online)
+        combine(Td.connected, networkFlow) { connected, netStatus ->
+            connected && netStatus != NetworkStatus.Offline
         }
+            .distinctUntilChanged()
+            .collectLatest { canFetch ->
+                if (!canFetch || full != null) return@collectLatest
+                var loaded = Thumbnails.full(thumbnailFileId)
+                if (loaded == null) {
+                    delay(750)
+                    loaded = Thumbnails.full(thumbnailFileId)
+                }
+                if (loaded != null) {
+                    full = loaded
+                } else if (!reportedMissing) {
+                    reportedMissing = true
+                    onThumbnailMissing?.invoke()
+                }
+            }
     }
 
     // Whatever this stands in front of, it is the colour behind every avatar and every thumbnail

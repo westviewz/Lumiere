@@ -88,6 +88,9 @@ class WatchCacheRules(
     private val rootFor: ((AccountStamp) -> File)? = null,
     /** Whether a sweep of [AccountStamp] may still act: its profile open and no switch under way. */
     private val mayAct: (AccountStamp) -> Boolean = { owner -> owner == stamp() && OwnedSessions.mayAct(owner, current = owner) },
+    private val extraProtected: (AccountStamp) -> Set<Int> = { owner ->
+        com.lumiere.app.music.MusicCacheProtection.protectedFileIds(owner)
+    },
 ) {
     /**
      * Held for the whole of a claim, because stepping through a series overlaps two of them.
@@ -167,11 +170,12 @@ class WatchCacheRules(
         if (cached.isEmpty()) return
         val busyNow = busy()
         val playingNow = if (sparePlaying) playing() else emptySet()
+        val protectedNow = extraProtected(ownerNow())
         val keptIds = keptFileIds()
         for (record in cached) {
             val fileId = resolve(record)
             if (fileId in keepFileIds || record.fileId in keepFileIds) continue
-            if (fileId in busyNow || fileId in inFlight || fileId in playingNow) continue
+            if (fileId in busyNow || fileId in inFlight || fileId in playingNow || fileId in protectedNow || record.fileId in protectedNow) continue
             if (forgetIfDownloaded(record)) continue
             // The same file downloaded from another message: the record stays, since it is still
             // the cached copy as far as this chat is concerned, and the file stays with the download.
@@ -199,7 +203,8 @@ class WatchCacheRules(
     private suspend fun evictOverCapOwned(capBytes: Long, keepFileIds: Set<Int>): Long {
         val cached = runCatching { settings.cachedVideosNow() }.getOrDefault(emptyList())
         if (cached.isEmpty()) return 0L
-        val spared = (busy() + playing() + inFlight.toSet() + keptFileIds() + keepFileIds).toMutableSet()
+        val protectedNow = extraProtected(ownerNow())
+        val spared = (busy() + playing() + inFlight.toSet() + keptFileIds() + keepFileIds + protectedNow).toMutableSet()
         val byId = mutableMapOf<Int, ResumeRecord>()
         val held = mutableListOf<CacheShelf.Held>()
         for (record in cached) {
@@ -290,6 +295,7 @@ class WatchCacheRules(
         val known = buildList {
             for (record in records) add(resolve(record))
             addAll(busy())
+            addAll(extraProtected(owner))
         }.distinct()
         val accounted = known.mapNotNull { runCatching { td.localPathAnyway(it) }.getOrNull() }
         if (accounted.size != known.size) return@withContext capped
@@ -325,13 +331,14 @@ class WatchCacheRules(
         val keptMessages = kept.map { it.chatId to it.messageId }.toSet()
         val busyNow = busy()
         val playingNow = if (sparePlaying) playing() else emptySet()
+        val protectedNow = extraProtected(owner)
         var freed = 0L
         for (record in runCatching { settings.cachedVideosNow() }.getOrDefault(emptyList())) {
             if (!mayAct(owner)) return@withContext freed
             val fileId = resolve(record)
             // After the lookup, which suspends: never the next profile's file of that id.
             if (!mayAct(owner)) return@withContext freed
-            if (fileId in keptIds || record.fileId in keptIds || fileId in busyNow || fileId in playingNow) continue
+            if (fileId in keptIds || record.fileId in keptIds || fileId in busyNow || fileId in playingNow || fileId in protectedNow || record.fileId in protectedNow) continue
             if ((record.chatId to record.messageId) in keptMessages) continue
             freed += deleteAndForget(record, fileId)
         }
@@ -386,14 +393,14 @@ class WatchCacheRules(
         const val STRAY_MIN_AGE_MS = 10 * 60_000L
 
         /**
-         * The directories a video can be in.
+         * The directories a video or streamed music file can be in.
          *
          * Photos, thumbnails, profile photos and stickers are deliberately absent: they are small,
          * deleting them makes the browse grid grey for no gain, and Settings has its own button
          * for the viewer who wants that space anyway. `temp` is here because a watch abandoned part
          * way leaves its bytes there, and half a video is still half a gigabyte.
          */
-        val MEDIA_DIRECTORIES = listOf("videos", "documents", "animations", "video_notes", "temp")
+        val MEDIA_DIRECTORIES = listOf("videos", "documents", "animations", "video_notes", "music", "temp")
 
         /** [strays] against a directory rather than a running app, so the walk can be tested. */
         fun straysIn(root: File, knownPaths: Set<String>): List<Stray> {

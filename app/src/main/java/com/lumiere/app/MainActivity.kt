@@ -173,7 +173,9 @@ import com.lumiere.app.ui.theme.LumiereTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import androidx.compose.runtime.snapshotFlow
 import com.lumiere.app.data.guardedLifecycleScope as lifecycleScope
 import kotlinx.coroutines.launch
@@ -509,6 +511,8 @@ class MainActivity : FragmentActivity() {
 
     override fun onResume() {
         super.onResume()
+        // Re-check active network immediately when resuming from system Wi-Fi/data toggles.
+        NetworkMonitor.recheck(this)
         // Back from the player (or never left): no press of Play is still on its way.
         com.lumiere.app.ui.components.PlayPress.end()
         lifecycleScope.launch {
@@ -1192,6 +1196,9 @@ private fun Root() {
             }
             wasOffline && auth is AuthState.Ready && !telegramConnected -> {
                 connectionNotice = ConnectionNotice.Reconnecting
+                if (networkStatus != NetworkStatus.Offline) {
+                    Td.retryConnecting()
+                }
             }
             wasOffline -> {
                 connectionNotice = ConnectionNotice.Hidden
@@ -1296,6 +1303,54 @@ private fun Root() {
     // sync's state changes and when Settings is opened; then it is the avatar's dot and a row in the account sheet, and a
     // normal line in Settings' sync row. Never a pill for good.
     val tvForStanding = FormFactor.isTv(context)
+    val storedAppMode by settings.appMode.collectAsStateWithLifecycle(initialValue = null)
+    val appMode = storedAppMode ?: com.lumiere.app.data.AppMode.Default
+    var tvModeFocusReturn by remember { mutableStateOf<com.lumiere.app.data.AppMode?>(null) }
+    var tvMusicEnteredBySwitch by remember { mutableStateOf(false) }
+    val selectAppMode: (com.lumiere.app.data.AppMode) -> Unit = { chosen ->
+        if (chosen != appMode) {
+            if (tvForStanding) {
+                tvModeFocusReturn = chosen
+                tvMusicEnteredBySwitch = chosen == com.lumiere.app.data.AppMode.Music
+            }
+            scope.launch { runCatching { settings.setAppMode(chosen) } }
+        }
+    }
+    val appModeController = remember(appMode, tvModeFocusReturn) {
+        com.lumiere.app.ui.browse.AppModeController(
+            mode = appMode,
+            onSelect = selectAppMode,
+            tvFocusReturn = tvModeFocusReturn,
+            onConsumeTvFocusReturn = { tvModeFocusReturn = null },
+        )
+    }
+    val inMusicRoot = appMode == com.lumiere.app.data.AppMode.Music &&
+        screen !is Screen.Settings && screen !is Screen.About && screen !is Screen.AddChats
+    val musicNav = com.lumiere.app.ui.music.rememberMusicNavState()
+    val musicActiveSourcesCount by remember(context) {
+        com.lumiere.app.player.MusicRuntime.sourcesStore(context).state
+            .map { snap -> snap.sources.count { it.enabled } }
+            .distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = 0)
+    val musicPlaylistCount by remember(context) {
+        com.lumiere.app.player.MusicRuntime.libraryStore(context).observedState
+            .map { snap -> snap.playlists.size }
+            .distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = 0)
+    val musicOfflineCount by remember(context) {
+        com.lumiere.app.player.MusicRuntime.offlineStore(context).state
+            .map { snap -> snap.completedEntries.size }
+            .distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = 0)
+    LaunchedEffect(Unit) {
+        var lastFolder = com.lumiere.app.data.Accounts.stamp.folder
+        com.lumiere.app.data.Accounts.activeFolder.collect { folder ->
+            if (folder != lastFolder) {
+                lastFolder = folder
+                musicNav.selectTab(com.lumiere.app.ui.music.MusicTab.Home)
+            }
+        }
+    }
     val inSettingsNow = screen is Screen.Settings
     var settingsVisits by remember { mutableStateOf(0) }
     LaunchedEffect(inSettingsNow) { if (inSettingsNow) settingsVisits++ }
@@ -1313,11 +1368,12 @@ private fun Root() {
         // The player's "Not enough space" asks for Free up space itself.
         downloadsFreeUp = if (requestedScreen == MainActivity.OPEN_FREE_UP_SPACE) downloadsFreeUp + 1 else 0
         downloadsAskedForRoom = true
+        selectAppMode(com.lumiere.app.data.AppMode.Video)
         screen = Screen.Downloads
         MainActivity.requestedScreen.value = null
     }
     val supportMoment by SupportReminder.moment.collectAsStateWithLifecycle()
-    val supportScreen = screen is Screen.Chats || screen is Screen.Downloads
+    val supportScreen = !inMusicRoot && (screen is Screen.Chats || screen is Screen.Downloads)
     var supportForcedShown by remember { mutableStateOf(false) }
     val supportOpenRequested by SupportReminder.openRequested.collectAsStateWithLifecycle()
     val crashAsking = CrashReports.pending.collectAsStateWithLifecycle().value != null
@@ -1768,7 +1824,7 @@ private fun Root() {
                 )
                 when (com.lumiere.app.player.PlayerKeyMap.shellKeyFor(press)) {
                     com.lumiere.app.player.PlayerKeyMap.ShellKey.Search -> {
-                        val onBrowse = screen is Screen.Chats
+                        val onBrowse = !inMusicRoot && screen is Screen.Chats
                         if (onBrowse) touchChrome.searchAsked = true
                         onBrowse
                     }
@@ -1778,7 +1834,7 @@ private fun Root() {
                     }
                     // F5 and Ctrl+R: the page's refresh, only where it has one (WP-40).
                     com.lumiere.app.player.PlayerKeyMap.ShellKey.Refresh ->
-                        screen is Screen.Chats && touchChrome.refreshNow()
+                        !inMusicRoot && screen is Screen.Chats && touchChrome.refreshNow()
                     null -> false
                 }
             },
@@ -1813,7 +1869,9 @@ private fun Root() {
             kotlinx.coroutines.delay(com.lumiere.app.ui.browse.HomeFirstPaint.HOLD_MAX_MS)
             homeHoldOver = true
         }
-        val holdForHome = reached && !setupPending && !gateUp && !(appLock?.onOpen == true && !appUnlocked) && !homeHoldOver && !com.lumiere.app.ui.browse.HomeFirstPaint.ready
+        val modeReady = storedAppMode != null
+        val holdForHome = reached && !setupPending && !gateUp && !(appLock?.onOpen == true && !appUnlocked) &&
+            (!modeReady || (appMode == com.lumiere.app.data.AppMode.Video && !homeHoldOver && !com.lumiere.app.ui.browse.HomeFirstPaint.ready))
         com.lumiere.app.ui.components.BrandLoaderHandOff(
             label = com.lumiere.app.ui.auth.loaderLabel(shownAuth, LocalStrings.current)
                 ?: if (holdForHome) LocalStrings.current.loginGettingReady else null,
@@ -2113,10 +2171,14 @@ private fun Root() {
         LaunchedEffect(requestedChat, chatsLoading) {
             val wanted = requestedChat ?: return@LaunchedEffect
             if (wanted == 0L) {
+                selectAppMode(com.lumiere.app.data.AppMode.Video)
                 screen = Screen.Chats
             } else {
                 if (chatsLoading) return@LaunchedEffect
-                chatList.value.firstOrNull { it.id == wanted }?.let { screen = Screen.Media(it) }
+                chatList.value.firstOrNull { it.id == wanted }?.let {
+                    selectAppMode(com.lumiere.app.data.AppMode.Video)
+                    screen = Screen.Media(it)
+                }
             }
             autoOpened = true
             autoOpenDecided = true
@@ -2159,6 +2221,7 @@ private fun Root() {
         LaunchedEffect(showAsk) {
             val ask = showAsk ?: return@LaunchedEffect
             autoOpened = true
+            selectAppMode(com.lumiere.app.data.AppMode.Video)
             screen = Screen.Chats
             pickedTabKey = BrowseSection.encode(BrowseSection.of(BrowseTab.Home))
             delay(HomeLaunch.WAIT_MS)
@@ -2185,6 +2248,7 @@ private fun Root() {
         }
         shellKeys.settings = openSettings
         val openDownloads: () -> Unit = {
+            touchChrome.youOpen = false
             if (screen !is Screen.Downloads) {
                 downloadsCameFrom = TouchRoutes.backTarget(
                     to = Screen.Downloads,
@@ -2215,6 +2279,7 @@ private fun Root() {
         // A page of the browser, from Settings or Downloads: the browser comes back on it.
         val browseTo: (BrowseSection) -> Unit = { section ->
             val show = {
+                selectAppMode(com.lumiere.app.data.AppMode.Video)
                 pickedTabKey = BrowseSection.encode(section)
                 screen = Screen.Chats
             }
@@ -2234,6 +2299,7 @@ private fun Root() {
                 browseTo(back ?: BrowseSection.of(BrowseTab.Chats))
             },
             onSearch = {
+                selectAppMode(com.lumiere.app.data.AppMode.Video)
                 screen = Screen.Chats
                 touchChrome.searchAsked = true
             },
@@ -2244,7 +2310,10 @@ private fun Root() {
             },
             onAddAccount = { profileFlow?.add() },
             onFavourites = { browseTo(BrowseSection.of(BrowseTab.Favorites)) },
-            onDownloads = openDownloads,
+            onDownloads = {
+                selectAppMode(com.lumiere.app.data.AppMode.Video)
+                openDownloads()
+            },
             onHistory = { tab ->
                 scope.launch { settings.setHistoryTab(tab.name) }
                 browseTo(BrowseSection.of(BrowseTab.History))
@@ -2271,12 +2340,25 @@ private fun Root() {
             // A profile panel or PIN pad, a notice, or the app lock over the pages: no hint over them.
             promptUp = (profileFlow != null && (profileFlow.stage != com.lumiere.app.ui.lock.ProfileFlow.Stage.Picker || profileFlow.notice != null)) ||
                 (appLock?.onOpen == true && !appUnlocked),
+            musicMenu = if (inMusicRoot) {
+                com.lumiere.app.ui.browse.MusicAccountMenuSpec(
+                    activeSourcesCount = musicActiveSourcesCount,
+                    playlistCount = musicPlaylistCount,
+                    offlineCount = musicOfflineCount,
+                    onChooseChats = { musicNav.openSources() },
+                    onPlaylists = { musicNav.openLibrary(com.lumiere.app.ui.music.MusicLibrarySection.Playlists) },
+                    onOfflineMusic = { musicNav.selectTab(com.lumiere.app.ui.music.MusicTab.Downloads) },
+                    onMusicSettings = { musicNav.openSettings() },
+                )
+            } else {
+                null
+            },
         )
 
         // The television's top bar over Downloads, as it is over the browser's pages. Settings has
         // none: it opens from the account's menu as a screen of its own, as About and the PIN pad do.
         val tvBar = FormFactor.isTv(context)
-        val tvBarShown = tvBar && screen is Screen.Downloads
+        val tvBarShown = tvBar && (inMusicRoot || screen is Screen.Downloads)
         val tvBarFocus = remember { androidx.compose.ui.focus.FocusRequester() }
         // Back from Settings to Downloads puts the remote back on the bar's picture, which opened it.
         var tvBarHold by remember { mutableStateOf(0) }
@@ -2595,6 +2677,9 @@ private fun Root() {
         val crashQuestion by CrashReports.pending.collectAsStateWithLifecycle()
         val crashPending = crashQuestion != null
         val noticeLanguage = languageNotice.language
+        androidx.compose.runtime.CompositionLocalProvider(
+            com.lumiere.app.ui.browse.LocalAppModeController provides appModeController,
+        ) {
         Box(Modifier.fillMaxSize()) {
             if (FormFactor.isTv(context)) {
                 val tvPageFocus = remember { androidx.compose.ui.focus.FocusRequester() }
@@ -2609,12 +2694,15 @@ private fun Root() {
                         com.lumiere.app.ui.browse.TvTopBar(
                             nav = touchNav,
                             current = null,
-                            inProfile = screen is Screen.Downloads,
-                            downloadsShown = screen is Screen.Downloads,
+                            inProfile = !inMusicRoot && screen is Screen.Downloads,
+                            downloadsShown = !inMusicRoot && screen is Screen.Downloads,
                             searchOpen = false,
+                            showTabs = !inMusicRoot,
+                            modeController = appModeController,
                             onHome = { stayOnBar(); touchNav.onHome() },
                             onChats = { stayOnBar(); touchNav.onChats() },
                             onSearch = {
+                                selectAppMode(com.lumiere.app.data.AppMode.Video)
                                 com.lumiere.app.ui.browse.TvBarSignals.searchAsked.value = true
                                 screen = Screen.Chats
                             },
@@ -2626,25 +2714,43 @@ private fun Root() {
                             modifier = Modifier.onFocusChanged { tvBarFocused = it.hasFocus },
                         )
                     },
-                ) { com.lumiere.app.ui.browse.ListPickerHost(watchedStore.lists, toast) { screens(screen) } }
+                ) {
+                    if (inMusicRoot) {
+                        com.lumiere.app.ui.music.MusicRootScreen(
+                            controller = appModeController,
+                            tv = true,
+                            tvHasReturnedToMode = tvMusicEnteredBySwitch,
+                            nav = musicNav,
+                            onOpenGeneralSettings = openSettings,
+                        )
+                    } else {
+                        com.lumiere.app.ui.browse.ListPickerHost(watchedStore.lists, toast) { screens(screen) }
+                    }
+                }
             } else {
                 // The phone: one floating bar over every page it belongs to, and the pages changing
                 // under it the way Home and Chats do (see PhoneBrowse), each keeping its scroll.
                 val holder = rememberSaveableStateHolder()
                 // The end a pushed screen comes in from: the right, or the left in a right to left language.
                 val endSign = if (androidx.compose.ui.platform.LocalLayoutDirection.current == androidx.compose.ui.unit.LayoutDirection.Rtl) -1 else 1
+                val phonePageKey = if (inMusicRoot) "music" else TouchScreens.key(screen)
+                val phoneTargetScreen: Screen? = if (inMusicRoot) null else screen
                 TouchNavHost(
                     nav = touchNav,
                     chrome = touchChrome,
-                    pageKey = TouchScreens.key(screen),
+                    pageKey = phonePageKey,
                     // The connection notice stands above the bar, never over it, and the pages make
                     // room for it (R4, 9.1): Offline is a card with Try again and Downloads.
-                    bannerShown = (connectionNotice != ConnectionNotice.Hidden && auth is AuthState.Ready) ||
-                        globalLine != com.lumiere.app.data.GlobalLine.Idle,
+                    // Music Mode renders its own non-overlapping offline workspace instead of stacking
+                    // Video Mode's bottom banner across MusicMiniBar and MusicBottomPill.
+                    bannerShown = !inMusicRoot && (
+                        (connectionNotice != ConnectionNotice.Hidden && auth is AuthState.Ready) ||
+                            globalLine != com.lumiere.app.data.GlobalLine.Idle
+                        ),
                     banner = {
                         // The notice first; the card only while it is really due, so the banner's fade-out
                         // after a notice clears never draws the card (or hands the remote to it).
-                        if (auth is AuthState.Ready && connectionNotice != ConnectionNotice.Hidden) {
+                        if (!inMusicRoot && auth is AuthState.Ready && connectionNotice != ConnectionNotice.Hidden) {
                             if (connectionNotice == ConnectionNotice.Offline) {
                                 com.lumiere.app.ui.connect.OfflineBanner(
                                     onOpenDownloads = openDownloads.takeIf { screen !is Screen.Downloads },
@@ -2652,7 +2758,7 @@ private fun Root() {
                             } else {
                                 ConnectionStatus(notice = connectionNotice)
                             }
-                        } else if (globalLine != com.lumiere.app.data.GlobalLine.Idle) {
+                        } else if (!inMusicRoot && globalLine != com.lumiere.app.data.GlobalLine.Idle) {
                             com.lumiere.app.ui.components.GlobalStatusPill(
                                 line = globalLine,
                                 syncStatus = syncStatus,
@@ -2674,13 +2780,17 @@ private fun Root() {
                     },
                 ) {
                     AnimatedContent(
-                        targetState = screen,
-                        contentKey = { TouchScreens.key(it) },
+                        targetState = phoneTargetScreen,
+                        contentKey = { it?.let(TouchScreens::key) ?: "music" },
                         transitionSpec = {
-                            val from = TouchScreens.order(initialState, pickedTab)
-                            val to = TouchScreens.order(targetState, pickedTab)
-                            val push = TouchScreens.isPushed(targetState) && initialState !is Screen.About && initialState !is Screen.AddChats
-                            val pop = TouchScreens.isPushed(initialState) && targetState !is Screen.About && targetState !is Screen.AddChats
+                            val initial = initialState
+                            val target = targetState
+                            val from = initial?.let { TouchScreens.order(it, pickedTab) }
+                            val to = target?.let { TouchScreens.order(it, pickedTab) }
+                            val push = target != null && TouchScreens.isPushed(target) &&
+                                initial !is Screen.About && initial !is Screen.AddChats
+                            val pop = initial != null && TouchScreens.isPushed(initial) &&
+                                target !is Screen.About && target !is Screen.AddChats
                             when {
                                 // Settings, pushed over the page that opened it and popped back off:
                                 // in from the end and out towards it, the way a pushed screen moves.
@@ -2706,19 +2816,29 @@ private fun Root() {
                         },
                         label = "phoneScreen",
                     ) { shown ->
-                        val key = TouchScreens.key(shown)
+                        val key = shown?.let(TouchScreens::key) ?: "music"
                         holder.SaveableStateProvider(key) {
                             CompositionLocalProvider(LocalTouchPageKey provides key) {
-                                com.lumiere.app.ui.browse.ListPickerHost(watchedStore.lists, toast) {
-                                    androidx.compose.foundation.layout.Box(
-                                        Modifier.pageBackScale(pageBack.floatValue, com.lumiere.app.ui.theme.rememberReducedMotion()),
-                                    ) { screens(shown) }
+                                if (shown == null) {
+                                    com.lumiere.app.ui.music.MusicRootScreen(
+                                        controller = appModeController,
+                                        tv = false,
+                                        nav = musicNav,
+                                        onOpenGeneralSettings = openSettings,
+                                    )
+                                } else {
+                                    com.lumiere.app.ui.browse.ListPickerHost(watchedStore.lists, toast) {
+                                        androidx.compose.foundation.layout.Box(
+                                            Modifier.pageBackScale(pageBack.floatValue, com.lumiere.app.ui.theme.rememberReducedMotion()),
+                                        ) { screens(shown) }
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
+        }
         }
 
         // Telegram links (CP79): a post, an invite or a public chat, from Search, a pinned post or
@@ -2925,7 +3045,7 @@ private fun Root() {
                     .tvPillSlot(),
             )
         }
-        if (connectionNotice == ConnectionNotice.Offline && auth is AuthState.Ready && FormFactor.isTv(context)) {
+        if (!inMusicRoot && connectionNotice == ConnectionNotice.Offline && auth is AuthState.Ready && FormFactor.isTv(context)) {
             com.lumiere.app.ui.connect.OfflineBanner(
                 modifier = if (FormFactor.isTv(context)) {
                     // On a TV, in the Connect banner's place: Up from the bar goes into it (HX22).

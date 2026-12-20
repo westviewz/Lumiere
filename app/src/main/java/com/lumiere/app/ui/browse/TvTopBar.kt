@@ -209,6 +209,10 @@ internal fun TvTopBar(
     chooseChatsFocus: FocusRequester? = null,
     /** The Downloads page is the one shown, for the quick entry's mark. */
     downloadsShown: Boolean = false,
+    /** True in Video Mode; false in Music Mode Phase 1 placeholder to hide Video tabs cleanly. */
+    showTabs: Boolean = true,
+    /** Optional mode controller (defaults to [LocalAppModeController]). */
+    modeController: AppModeController? = LocalAppModeController.current,
 ) {
     val s = LocalStrings.current
     var profileOpen by remember { mutableStateOf(false) }
@@ -240,11 +244,27 @@ internal fun TvTopBar(
     val searchFocus = remember { FocusRequester() }
     val ownProfileFocus = remember { FocusRequester() }
     val downloadsFocus = remember { FocusRequester() }
+    val videoModeFocus = remember { FocusRequester() }
+    val musicModeFocus = remember { FocusRequester() }
+    val activeMusicFocus = if (!showTabs) currentFocus else musicModeFocus
+    val activeVideoFocus = videoModeFocus
+    LaunchedEffect(modeController?.tvFocusReturn, showTabs) {
+        val targetMode = modeController?.tvFocusReturn ?: return@LaunchedEffect
+        if (targetMode == com.lumiere.app.data.AppMode.Video && showTabs) {
+            withFrameNanos { }
+            runCatching { activeVideoFocus.requestFocus() }
+            modeController.onConsumeTvFocusReturn()
+        } else if (targetMode == com.lumiere.app.data.AppMode.Music && !showTabs) {
+            withFrameNanos { }
+            runCatching { activeMusicFocus.requestFocus() }
+            modeController.onConsumeTvFocusReturn()
+        }
+    }
     // Which item the shared requester sits on; every other one keeps its own.
-    val target = if (searchOpen) null else current
+    val target = if (searchOpen || !showTabs) null else current
     fun focusOf(tab: TvBarTab, own: FocusRequester) = if (target == tab) currentFocus else own
     val searchRequester = if (searchOpen) currentFocus else searchFocus
-    val profileRequester = if (!searchOpen && current == null) currentFocus else ownProfileFocus
+    val profileRequester = if (showTabs && !searchOpen && current == null) currentFocus else ownProfileFocus
 
     Box(
         modifier
@@ -320,33 +340,45 @@ internal fun TvTopBar(
                     )
                 },
             ) {
-            Row(
-                Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = Tv.FocusClearance),
-                // The width the account's name used to take goes to the gaps, one gap between every item (user, 2026-11-25).
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                BarTab(s.commonSearch, TmIcons.Search, searchOpen, onSearch, Modifier.focusRequester(searchRequester).tvReturnPoint(searchRequester))
-                BarTab(s.browseTabHome, TmIcons.Home, current == TvBarTab.Home && !searchOpen, onHome, Modifier.focusRequester(focusOf(TvBarTab.Home, homeFocus)).tvReturnPoint(focusOf(TvBarTab.Home, homeFocus)))
-                BarTab(s.browseTabChats, TmIcons.Chats, current == TvBarTab.Chats && !searchOpen, onChats, Modifier.focusRequester(focusOf(TvBarTab.Chats, chatsFocus)).tvReturnPoint(focusOf(TvBarTab.Chats, chatsFocus)))
-                // Downloads is a place of its own (R2, PL-16): its name written, after Chats, so Right
-                // from Chats reaches it and it shows how many are running.
-                BarTab(
-                    s.navDownloads, TmIcons.Download, selected = downloadsShown && !searchOpen, onClick = { beforeProfile(); nav.onDownloads() },
-                    badge = nav.downloadCount,
-                    modifier = Modifier.focusRequester(downloadsFocus).tvReturnPoint(downloadsFocus),
-                )
-                // Watch later is no tab here (WP-14): it stays in the account menu and in History.
-                // Add or remove chats, after the quick entries: an action, not a page, so it is
-                // only an icon (named under the remote's focus) after the places.
-                if (onChooseChats != null) {
-                    com.lumiere.app.ui.components.ChooseChatsButton(
-                        focus = chooseChatsFocus,
-                        size = CLUSTER_ITEM,
-                        onClick = onChooseChats,
+            if (showTabs) {
+                Row(
+                    Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = Tv.FocusClearance),
+                    // The width the account's name used to take goes to the gaps, one gap between every item (user, 2026-11-25).
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    BarTab(s.commonSearch, TmIcons.Search, searchOpen, onSearch, Modifier.focusRequester(searchRequester).tvReturnPoint(searchRequester))
+                    BarTab(s.browseTabHome, TmIcons.Home, current == TvBarTab.Home && !searchOpen, onHome, Modifier.focusRequester(focusOf(TvBarTab.Home, homeFocus)).tvReturnPoint(focusOf(TvBarTab.Home, homeFocus)))
+                    BarTab(s.browseTabChats, TmIcons.Chats, current == TvBarTab.Chats && !searchOpen, onChats, Modifier.focusRequester(focusOf(TvBarTab.Chats, chatsFocus)).tvReturnPoint(focusOf(TvBarTab.Chats, chatsFocus)))
+                    // Downloads is a place of its own (R2, PL-16): its name written, after Chats, so Right
+                    // from Chats reaches it and it shows how many are running.
+                    BarTab(
+                        s.navDownloads, TmIcons.Download, selected = downloadsShown && !searchOpen, onClick = { beforeProfile(); nav.onDownloads() },
+                        badge = nav.downloadCount,
+                        modifier = Modifier.focusRequester(downloadsFocus).tvReturnPoint(downloadsFocus),
                     )
+                    // Watch later is no tab here (WP-14): it stays in the account menu and in History.
+                    // Add or remove chats, after the quick entries: an action, not a page, so it is
+                    // only an icon (named under the remote's focus) after the places.
+                    if (onChooseChats != null) {
+                        com.lumiere.app.ui.components.ChooseChatsButton(
+                            focus = chooseChatsFocus,
+                            size = CLUSTER_ITEM,
+                            onClick = onChooseChats,
+                        )
+                    }
                 }
             }
+            }
+            if (modeController != null) {
+                Spacer(Modifier.width(12.dp))
+                com.lumiere.app.ui.components.AppModeSwitch(
+                    mode = modeController.mode,
+                    onSelect = modeController.onSelect,
+                    tv = true,
+                    videoFocus = activeVideoFocus,
+                    musicFocus = activeMusicFocus,
+                )
             }
             Spacer(Modifier.width(18.dp))
             // The app's own mark at the picture's size, the way a television's home screen signs

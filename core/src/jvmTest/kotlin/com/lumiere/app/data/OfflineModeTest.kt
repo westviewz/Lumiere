@@ -176,4 +176,29 @@ class OfflineModeTest {
         val few = OfflineHomeRows.cacheCandidates(listOf(HomeRow.Continue(listOf(record(1), record(2))), HomeRow.WatchLater(listOf(later))), emptyList())
         assertEquals(listOf(key(1), key(2), later.key), few.map { it.first })
     }
+
+    @Test
+    fun `retryConnecting invokes registered network recheck hook and offline to online transition is a switch`() = runTest {
+        val offlineFacts = NetworkFacts(known = true, hasNetwork = false, internet = false)
+        val onlineFacts = NetworkFacts(
+            known = true,
+            hasNetwork = true,
+            internet = true,
+            validated = true,
+            kind = NetworkKind.WiFi,
+            id = "wifi-1",
+        )
+        assertTrue(onlineFacts.isSwitchFrom(offlineFacts))
+        assertFalse(onlineFacts.isSwitchFrom(onlineFacts))
+
+        var recheckCalls = 0
+        val prev = Td.onRetryRecheckNetwork
+        try {
+            Td.onRetryRecheckNetwork = { recheckCalls++ }
+            Td.retryConnecting()
+            assertEquals(1, recheckCalls)
+        } finally {
+            Td.onRetryRecheckNetwork = prev
+        }
+    }
 }

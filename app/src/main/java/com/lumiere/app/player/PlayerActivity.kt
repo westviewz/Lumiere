@@ -2932,6 +2932,7 @@ class PlayerActivity : FragmentActivity(), TrackPickerHost {
      * ExoPlayer, and VLC is not offered again in this version ([EngineAvailability.markLoadFailed]).
      */
     private fun startVlcPlayback(client: TdlClient, carry: EngineCarry?) {
+        SharedPlaybackCoordinator.acquireForVideo(this) { yieldToMusicPlayback() }
         lifecycleScope.launch {
             val built = try {
                 buildVlcEngine(client)
@@ -2939,7 +2940,7 @@ class PlayerActivity : FragmentActivity(), TrackPickerHost {
                 Log.w(START_TAG, "VLC did not start for file $fileId: ${e.message}")
                 null
             }
-            if (isFinishing || isDestroyed) {
+            if (isFinishing || isDestroyed || !SharedPlaybackCoordinator.isVideoOwner(this@PlayerActivity)) {
                 built?.first?.release()
                 return@launch
             }
@@ -3176,6 +3177,7 @@ class PlayerActivity : FragmentActivity(), TrackPickerHost {
 
     /** Builds the player, points it at the file, and puts a video surface in front of it. */
     private fun startExoPlayback(client: TdlClient?) {
+        SharedPlaybackCoordinator.acquireForVideo(this) { yieldToMusicPlayback() }
         val exo = buildPlayer(client).also { built ->
             markStart("player built", STAGE_BUILT)
             built.addListener(playerListener)
@@ -5301,6 +5303,20 @@ class PlayerActivity : FragmentActivity(), TrackPickerHost {
             playing?.pause()
             finish()
         }
+    }
+
+    /** Yields active foreground, PiP, or background Video playback cleanly when Music takes ownership. */
+    private fun yieldToMusicPlayback() {
+        val action = Runnable {
+            if (isDestroyed) return@Runnable
+            saveResumePosition(leaving = true)
+            endBackgroundAudio(finish = false)
+            mediaSession?.release()
+            mediaSession = null
+            letGoOfPlayer()
+            if (!isFinishing) finish()
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) action.run() else runOnUiThread(action)
     }
 
     /**
@@ -11262,6 +11278,7 @@ class PlayerActivity : FragmentActivity(), TrackPickerHost {
         // any request once closed as well (TdByteWindow.shut).
         letGoOfStreamBounds()
         stopDownload()
+        SharedPlaybackCoordinator.releaseVideo(this)
         super.onDestroy()
     }
 

@@ -69,6 +69,7 @@ object DownloadFiles {
         downloadsDir: File,
         name: String,
         transfer: Transfer = Transfer.Native,
+        deleteSource: Boolean = true,
         onProgress: (done: Long, total: Long) -> Unit = { _, _ -> },
     ): File = withContext(Dispatchers.IO) {
         if (!src.isFile) throw FileNotFoundException("Nothing to move at ${src.absolutePath}")
@@ -78,7 +79,7 @@ object DownloadFiles {
         val total = src.length()
         val target = freeName(downloadsDir, name)
 
-        if (sameStore(src, downloadsDir)) {
+        if (deleteSource && sameStore(src, downloadsDir)) {
             try {
                 Files.move(src.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE)
                 onProgress(total, total)
@@ -100,11 +101,13 @@ object DownloadFiles {
             runCatching { Files.deleteIfExists(part.toPath()) }
             throw failure
         }
-        // The download is whole and in place by now, so a source that will not go is logged rather
-        // than thrown: failing here would report a finished download as a failed one. TDLib's own
-        // delete, which the caller makes next, takes it anyway.
-        if (!runCatching { Files.deleteIfExists(src.toPath()) }.getOrDefault(false) && src.exists()) {
-            Logger.w(TAG, "Moved ${src.name} into Downloads but could not delete the original")
+        if (deleteSource) {
+            // The download is whole and in place by now, so a source that will not go is logged rather
+            // than thrown: failing here would report a finished download as a failed one. TDLib's own
+            // delete, which the caller makes next, takes it anyway.
+            if (!runCatching { Files.deleteIfExists(src.toPath()) }.getOrDefault(false) && src.exists()) {
+                Logger.w(TAG, "Moved ${src.name} into Downloads but could not delete the original")
+            }
         }
         target
     }

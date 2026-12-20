@@ -18,7 +18,7 @@ object AccountKeys {
         "resume_sync", "resume_sync_message", "resume_sync_keys", "resume_sync_file", "resume_sync_favourites",
         "resume_sync_at", "resume_sync_account", "resume_sync_sent_at", "resume_sync_status",
         "sync_channel", "sync_channel_title", "sync_channel_account", "sync_channel_block",
-        "sync_file_chat", "sync_sent_chat", "sync_old_copy",
+        "sync_file_chat", "sync_sent_chat", "sync_old_copy", "music_cloud_sync", "music_auto_sync",
         "keep_place_card_seen", "keep_place_wrote_at",
         "last_chat", "kids_chats", "chat_snapshot", "account_snapshot", "recent_searches", "keep_next_shows",
         "new_video_seen", "new_video_offered", "episode_alert_seen", "episode_alert_told", "piece_gaps",
@@ -69,6 +69,7 @@ object AccountKeys {
         "engine_switch_on_error", "suggest_vlc", "engine_history", "remedy_memory", "frame_rate_matching",
         "tunneled_playback", "audio_passthrough", "playback_stats", "play_chat_order", "play_all_skip_watched", "keep_repeat",
         "preferred_audio_language", "preferred_subtitle_language", "subtitle_mode", "developer_options",
+        "app_mode", "music_lookup_artwork", "music_lookup_lyrics",
         "audio_", "text_", "subs_", "series_name_",
         // One video's own subtitle look (WP-29, "This video only"): per video, this device.
         "substyle_",

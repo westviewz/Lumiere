@@ -49,6 +49,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -251,11 +253,12 @@ private fun NavBar(
     val current = navPlaceOf(state)
     val reduced = rememberReducedMotion() || Motion.reduced
     val inFlight = rememberDownloadsInFlight()
+    val modeScope = rememberCoroutineScope()
     // Settings' "Icons only in the menu": the names go, and each place is a round icon button,
     // its name in the tooltip.
     // Drawn once the choice is read, so a compact bar never opens wide and shrinks.
     val compact = state.settings.compactNav.collectAsState(initial = null).value ?: return
-    val fitted = rememberFittedCell(listOf(s.browseTabHome, s.navChats, s.commonSearch, s.navDownloads), room)
+    val fitted = rememberFittedCell(listOf(s.browseTabHome, s.navChats, s.commonSearch, s.navDownloads, s.musicModeMusic), room)
     val cell = if (compact) NavCellSize(COMPACT_ITEM, COMPACT_ITEM) else fitted
     // The highlight slides between places, but jumps with the cells when the setting changes them.
     var lastCell by remember { mutableStateOf(cell) }
@@ -308,6 +311,10 @@ private fun NavBar(
                     NavButton(TmIcons.Search, s.commonSearch, "${COMMAND}K", current == NavPlace.Search) { state.paletteOpen = !state.paletteOpen }
                     // Downloads is a place of its own (R2), with the number running; the key opens it from anywhere.
                     NavButton(TmIcons.Download, s.navDownloads, DOWNLOADS_SHORTCUT, current == NavPlace.Downloads, badge = inFlight) { state.toggleDownloads() }
+                    NavButton(TmIcons.MusicMode, s.musicModeMusic, null, false) {
+                        state.closePlayer()
+                        modeScope.launch { state.settings.setAppMode(com.lumiere.app.data.AppMode.Music) }
+                    }
                     ProfileButton(
                         account = account,
                         profile = profile,
@@ -350,7 +357,7 @@ private fun rememberFittedCell(labels: List<String>, room: Dp): NavCellSize {
         // padding, the gaps and a preview's word.
         val badge = brand?.let { with(density) { measurer.measure(it, badgeStyle, maxLines = 1).size.width.toDp() } + BRAND_SIDES } ?: 0.dp
         val besides = NAV_PADDING * 2 + NAV_GAP * 4 + badge + NAV_MARGIN * 2
-        val budget = if (room == Dp.Infinity) Dp.Infinity else maxOf(NAV_ITEM, (room - besides) / 5)
+        val budget = if (room == Dp.Infinity) Dp.Infinity else maxOf(NAV_ITEM, (room - besides) / 6)
         var style = caption
         var scale = 1f
         var words = widest(style)
