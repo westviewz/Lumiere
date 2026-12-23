@@ -43,7 +43,7 @@ Release builds and their matching Corresponding Source archives are published on
 - **Android / Android TV:** `Lumiere-<version>-universal.apk`
 - **Corresponding Source archives (attached per release):**
   - `nextlib-corresponding-source-1.11.1-0.16.0-tm4.tar.gz` (NextLib commit `2dc77cd2d9352bc308aa26782f9c77a320df510b`, Lumiere/TMPlayer `-tm4` patch, standalone rebuild script `lumiere/rebuild-standalone.sh`, FFmpeg `9.0.1`, dav1d `1.5.4`, Mbed TLS `3.6.7`, and `SHA256SUMS`; reproducible via `scripts/build-nextlib-source.sh`)
-  - `tdlib-openssl-corresponding-source-1.8.67-1.1.1w.tar.gz` (OpenSSL `1.1.1w`, TDLib `1.8.67`, `tdl-coroutines 15.0.0`, and `SHA256SUMS`; reproducible via `scripts/build-tdlib-openssl-source.sh`)
+  - `tdlib-openssl-corresponding-source-1.8.67-3.5.10.tar.gz` (OpenSSL `3.5.10`, TDLib `1.8.67`, `tdl-coroutines 15.0.0`, and `SHA256SUMS`; reproducible via `scripts/build-tdlib-openssl-source.sh`)
   - `desugar-jdk-libs-corresponding-source-2.1.5.tar.gz` (`google/desugar_jdk_libs` commit `73170c345e6a762fc6a1f0301bb15218850023ef`, `VERSION_JDK11_NIO.txt = 2.1.5`, and `SHA256SUMS`; reproducible via `scripts/build-desugar-source.sh`)
   - Lumiere application source at the corresponding release Git tag (`https://github.com/westviewz/Lumiere/releases/tag/v<version>`).
 
@@ -53,7 +53,7 @@ Release builds and their matching Corresponding Source archives are published on
    - `TG_API_ID`, `TG_API_HASH`
    - Required for release APKs: `KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, `KEY_PASSWORD` (release builds fail if `KEYSTORE_BASE64` is missing; temporary keys are permitted only for manual non-release test builds)
    - Optional integrations: `TMDB_API_KEY`, `OMDB_API_KEY`, `OPENSUBTITLES_API_KEY`, `SENTRY_DSN`
-2. Push a release tag (`vX.Y.Z`) or run the **Release** workflow manually from the Actions tab. The workflow builds `nextlib-media3ext` `-tm4` from source via `scripts/build-media3ext.sh`, enforces `-PtmRequireMedia3ext=true`, verifies JNI symbols and 16 KB page alignment (`scripts/check-16kb.sh`), and generates the Corresponding Source tarballs.
+2. Push a release tag (`vX.Y.Z`) or run the **Release** workflow manually from the Actions tab. The workflow rebuilds TDLib for both ARM ABIs against OpenSSL 3.5.10, verifies the APK contains exactly those libraries, and builds `nextlib-media3ext` `-tm4` from source via `scripts/build-media3ext.sh`, enforces `-PtmRequireMedia3ext=true`, verifies JNI symbols and 16 KB page alignment (`scripts/check-16kb.sh`), and generates the Corresponding Source tarballs.
 
 ## Building from Source
 

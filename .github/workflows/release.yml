@@ -39,9 +39,13 @@ jobs:
           python3 scripts/release-version.py --github-output "$RAW"
           echo "tag=$RAW" >> "$GITHUB_OUTPUT"
 
+  tdlib-native:
+    name: Rebuild TDLib
+    uses: ./.github/workflows/tdlib-android.yml
+
   android:
     name: Android (APK)
-    needs: version
+    needs: [version, tdlib-native]
     runs-on: ubuntu-latest
 
     steps:
@@ -55,6 +59,19 @@ jobs:
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v6
+
+      - name: Download rebuilt TDLib native libraries
+        uses: actions/download-artifact@v8
+        with:
+          pattern: tdlib-android-*
+          path: build/tdlib-android/libs
+          merge-multiple: true
+
+      - name: Replace and verify the TDLib Android AAR
+        run: |
+          python3 scripts/patch-tdlib-android.py patch \
+            --libs build/tdlib-android/libs \
+            --output build/tdlib-android/tdl-coroutines-android-openssl-3.5.10.aar
 
       - name: Restore NextLib (-tm4) AAR cache
         uses: actions/cache@v4
@@ -138,6 +155,7 @@ jobs:
           chmod +x gradlew scripts/check-16kb.sh
           ./gradlew :app:assembleRelease \
             -PtmRequireMedia3ext=true \
+            -PtmRequirePatchedTdlib=true \
             -PtmVersionName=${{ needs.version.outputs.name }} \
             -PtmVersionCode=${{ needs.version.outputs.code }}
 
@@ -165,6 +183,12 @@ jobs:
             cp "$SRC" "dist/Lumiere-$VERSION-universal.apk"
           fi
           ls -la dist
+
+      - name: Verify packaged TDLib on both ARM ABIs
+        run: |
+          python3 scripts/patch-tdlib-android.py verify-apk \
+            --apk app/build/outputs/apk/release/app-universal-release.apk \
+            --patched build/tdlib-android/tdl-coroutines-android-openssl-3.5.10.aar
 
       - name: Check 16 KB page alignment
         run: scripts/check-16kb.sh app/build/outputs/apk/release/app-universal-release.apk
@@ -197,7 +221,7 @@ jobs:
           scripts/build-tdlib-openssl-source.sh dist
           scripts/build-desugar-source.sh dist
           NEXTLIB_ARCHIVE="dist/nextlib-corresponding-source-1.11.1-0.16.0-tm4.tar.gz"
-          TDLIB_ARCHIVE="dist/tdlib-openssl-corresponding-source-1.8.67-1.1.1w.tar.gz"
+          TDLIB_ARCHIVE="dist/tdlib-openssl-corresponding-source-1.8.67-3.5.10.tar.gz"
           DESUGAR_ARCHIVE="dist/desugar-jdk-libs-corresponding-source-2.1.5.tar.gz"
           for a in "$NEXTLIB_ARCHIVE" "$TDLIB_ARCHIVE" "$DESUGAR_ARCHIVE"; do
             [ -s "$a" ] || { echo "::error::Missing $a"; exit 1; }
@@ -206,12 +230,12 @@ jobs:
           tar -tzf "$NEXTLIB_ARCHIVE" | grep -q "lumiere/rebuild-standalone.sh"
           tar -tzf "$NEXTLIB_ARCHIVE" | grep -q "upstream-sources/ffmpeg-9.0.1.tar.gz"
           tar -tzf "$NEXTLIB_ARCHIVE" | grep -q "upstream-sources/dav1d-1.5.4.tar.gz"
-          tar -tzf "$TDLIB_ARCHIVE" | grep -q "openssl-1.1.1w.tar.gz"
+          tar -tzf "$TDLIB_ARCHIVE" | grep -q "openssl-3.5.10.tar.gz"
           tar -tzf "$TDLIB_ARCHIVE" | grep -q "td-bc9c263e.tar.gz"
           tar -tzf "$TDLIB_ARCHIVE" | grep -q "LICENSE-OPENSSL-EXCEPTION.md"
           tar -tzf "$DESUGAR_ARCHIVE" | grep -q "desugar_jdk_libs-73170c34.tar.gz"
           tar -tzf "$DESUGAR_ARCHIVE" | grep -q "SHA256SUMS"
-          rm -rf dist/downloads dist/nextlib-corresponding-source-1.11.1-0.16.0-tm4 dist/tdlib-openssl-corresponding-source-1.8.67-1.1.1w dist/desugar-jdk-libs-corresponding-source-2.1.5
+          rm -rf dist/downloads dist/nextlib-corresponding-source-1.11.1-0.16.0-tm4 dist/tdlib-openssl-corresponding-source-1.8.67-3.5.10 dist/desugar-jdk-libs-corresponding-source-2.1.5
           ls -la dist
 
       - name: Upload Corresponding Source artifacts
@@ -246,7 +270,7 @@ jobs:
         run: |
           VERSION="${{ needs.version.outputs.name }}"
           NEXTLIB_TAR="nextlib-corresponding-source-1.11.1-0.16.0-tm4.tar.gz"
-          TDLIB_TAR="tdlib-openssl-corresponding-source-1.8.67-1.1.1w.tar.gz"
+          TDLIB_TAR="tdlib-openssl-corresponding-source-1.8.67-3.5.10.tar.gz"
           DESUGAR_TAR="desugar-jdk-libs-corresponding-source-2.1.5.tar.gz"
           for f in "Lumiere-$VERSION-universal.apk" "$NEXTLIB_TAR" "$TDLIB_TAR" "$DESUGAR_TAR"; do
             if [ ! -s "dist/$f" ]; then
@@ -279,7 +303,7 @@ jobs:
             | --- | --- |
             | Android TV, sticks and phones | `Lumiere-${{ needs.version.outputs.name }}-universal.apk` |
             | NextLib + FFmpeg 9.0.1 + dav1d 1.5.4 + `-tm4` patch source | `nextlib-corresponding-source-1.11.1-0.16.0-tm4.tar.gz` |
-            | OpenSSL 1.1.1w + TDLib 1.8.67 + tdl-coroutines 15.0.0 source | `tdlib-openssl-corresponding-source-1.8.67-1.1.1w.tar.gz` |
+            | OpenSSL 3.5.10 + TDLib 1.8.67 + tdl-coroutines 15.0.0 source | `tdlib-openssl-corresponding-source-1.8.67-3.5.10.tar.gz` |
             | Desugar JDK Libs 2.1.5 (`73170c345e`) source | `desugar-jdk-libs-corresponding-source-2.1.5.tar.gz` |
             | Release checksums | `SHA256SUMS` |
 

@@ -106,6 +106,32 @@ if (!media3extAar.isFile) {
     logger.lifecycle("FFmpeg extension: nextlib from Maven Central, without the extra video decoders (scripts/build-media3ext.sh builds them)")
 }
 
+
+// A rebuilt copy of the same tdl-coroutines Android AAR, with only its ARM JNI payload replaced.
+// Debug builds may compile using the upstream AAR before the native build has completed.
+val patchedTdlib = rootProject.file("build/tdlib-android/tdl-coroutines-android-openssl-3.5.10.aar")
+val usePatchedTdlib = patchedTdlib.isFile
+val requirePatchedTdlib = providers.gradleProperty("tmRequirePatchedTdlib").orNull == "true"
+if (requirePatchedTdlib && !usePatchedTdlib) {
+    throw GradleException("Missing rebuilt TDLib AAR. Run scripts/build-tdlib-android.sh for both ARM ABIs and scripts/patch-tdlib-android.py.")
+}
+if (usePatchedTdlib) {
+    require(releaseAbis.all { it in setOf("arm64-v8a", "armeabi-v7a") }) {
+        "The rebuilt TDLib AAR supports ARM64 and ARMv7 only."
+    }
+    configurations.configureEach {
+        exclude(group = "dev.g000sha256", module = "tdl-coroutines")
+        exclude(group = "dev.g000sha256", module = "tdl-coroutines-android")
+    }
+}
+
+// Prevent an accidental public release containing the outdated native crypto implementation.
+tasks.matching { it.name == "preReleaseBuild" }.configureEach {
+    doFirst {
+        check(usePatchedTdlib) { "Release requires the rebuilt TDLib OpenSSL 3.5.10 AAR." }
+    }
+}
+
 android {
     namespace = "com.lumiere.app"
     // 37 because tdl-coroutines 14+ refuses to be compiled against anything older. targetSdk is
@@ -249,6 +275,7 @@ android {
             // the device, which every phone and TV we target can afford more easily than a
             // download twice the size.
             useLegacyPackaging = true
+            if (usePatchedTdlib) keepDebugSymbols += "**/libtdjsonjava.so"
         }
         resources.excludes += setOf("META-INF/*.version", "kotlin/**", "DebugProbesKt.bin")
     }
@@ -411,6 +438,12 @@ dependencies {
     // that is not Android's, shared with the desktop app. It brings tdl-coroutines, coroutines and
     // DataStore's preferences core with it.
     implementation(project(":core"))
+    if (usePatchedTdlib) {
+        implementation(files(patchedTdlib))
+        // Preserve the runtime dependency of upstream tdl-coroutines Android metadata. Kotlin,
+        // coroutines and serialization are already exposed by :core.
+        implementation("org.jetbrains.kotlinx:atomicfu:0.33.0")
+    }
     // The Compose pieces shared with the desktop: palette and Material 3 theme, icons, skeletons,
     // thumbnails, the QR code, back handling and the device form. Built against the same BOM.
     implementation(project(":ui"))

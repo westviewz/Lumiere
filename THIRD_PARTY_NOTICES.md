@@ -23,17 +23,15 @@ Release builds of the Android APK compile NextLib from source using `scripts/bui
 
 **Corresponding source archive:** `nextlib-corresponding-source-1.11.1-0.16.0-tm4.tar.gz` (attached to each Lumiere GitHub release and reproducible via `scripts/build-nextlib-source.sh`). It contains NextLib commit `2dc77cd2d9352bc308aa26782f9c77a320df510b`, `lumiere/tmplayer-decoders.patch`, standalone rebuild script `lumiere/rebuild-standalone.sh`, FFmpeg 9.0.1, dav1d 1.5.4, Mbed TLS 3.6.7, and verified `SHA256SUMS`.
 
-### TDLib 1.8.67 with OpenSSL 1.1.1w
+### TDLib 1.8.67 with OpenSSL 3.5.10
 
-`tdl-coroutines` 15.0.0 bundles prebuilt Android TDLib 1.8.67 native libraries (`libtdjsonjava.so`), which statically link OpenSSL 1.1.1w.
+Android production builds use `tdl-coroutines` 15.0.0 with its original Kotlin classes and rebuilt TDLib 1.8.67 native libraries (`libtdjsonjava.so`) for ARM64 and ARMv7, statically linking OpenSSL 3.5.10.
 
-- OpenSSL 1.1.1w: OpenSSL License and the original SSLeay License (dual licence): <https://www.openssl.org/source/old/1.1.1/openssl-1.1.1w.tar.gz>
+- TDLib: Boost Software License 1.0, <https://github.com/tdlib/td>
+- tdl-coroutines: Apache-2.0, <https://github.com/g000sha256/tdl-coroutines>
+- OpenSSL 3.5.10: Apache-2.0, <https://github.com/openssl/openssl>
 
-As required by the OpenSSL License: This product includes software developed by the OpenSSL Project for use in the OpenSSL Toolkit (<https://www.openssl.org/>). This product includes cryptographic software written by Eric Young (eay@cryptsoft.com).
-
-Because the OpenSSL License is considered incompatible with GPL-3.0, upstream TMPlayer provided [`LICENSE-OPENSSL-EXCEPTION.md`](LICENSE-OPENSSL-EXCEPTION.md), whose terms condition binary distribution on providing Corresponding Source for the parts of OpenSSL used as well as the covered work. Extension of that Section 7 exception to Lumiere's own contributions remains pending copyright-holder/legal review.
-
-**Corresponding source archive:** `tdlib-openssl-corresponding-source-1.8.67-1.1.1w.tar.gz` (attached to each Lumiere GitHub release and reproducible via `scripts/build-tdlib-openssl-source.sh`). It contains OpenSSL 1.1.1w, TDLib 1.8.67 (`bc9c263e2bfee06aaab41e82db51a103376030bc`), `tdl-coroutines` 15.0.0 (`1e21103b4204a9dae060b8f203a4fcc1388cdb3d`), `LICENSE-OPENSSL-EXCEPTION.md`, and verified `SHA256SUMS`.
+**Corresponding source archive:** `tdlib-openssl-corresponding-source-1.8.67-3.5.10.tar.gz` contains the pinned sources, checksums and matching native build and AAR patch scripts. Development builds without the rebuilt AAR can use the original OpenSSL 1.1.1w binaries from the wrapper. The original OpenSSL and SSLeay licence terms and `LICENSE-OPENSSL-EXCEPTION.md` continue to apply to those development binaries.
 
 ### Morphe Manager (SessionInstaller adaptation)
 
