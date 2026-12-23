@@ -1,4 +1,5 @@
 import java.util.Properties
+import java.util.zip.ZipFile
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
@@ -129,6 +130,24 @@ if (usePatchedTdlib) {
 tasks.matching { it.name == "preReleaseBuild" }.configureEach {
     doFirst {
         check(usePatchedTdlib) { "Release requires the rebuilt TDLib OpenSSL 3.5.10 AAR." }
+        ZipFile(patchedTdlib).use { aar ->
+            val supportedAbis = setOf("arm64-v8a", "armeabi-v7a")
+            val bundled = aar.entries().asSequence()
+                .filter { it.name.endsWith("/libtdjsonjava.so") }
+                .map { it.name }
+                .toSet()
+            check(bundled == supportedAbis.map { "jni/$it/libtdjsonjava.so" }.toSet()) {
+                "Rebuilt TDLib AAR must contain exactly the two supported ARM libraries."
+            }
+            for (entry in bundled) {
+                val binary = aar.getInputStream(aar.getEntry(entry)).use { it.readBytes() }
+                val strings = binary.toString(Charsets.ISO_8859_1)
+                check("OpenSSL 3.5.10" in strings && "OpenSSL 1.1.1" !in strings &&
+                    "JNI_OnLoad" in strings && "org/drinkless/tdlib/JsonClient" in strings) {
+                    "Unsupported OpenSSL or TDLib JNI interface in $entry."
+                }
+            }
+        }
     }
 }
 
