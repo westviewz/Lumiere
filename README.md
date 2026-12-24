@@ -9,6 +9,14 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/westviewz/Lumiere/releases/download/v1.5.0/Lumiere-1.5.0-universal.apk">
+    <img src="art/download-android.png" width="260" alt="Download Lumiere 1.5.0 for Android (universal APK)" />
+  </a>
+  <br />
+  <sub>v1.5.0 · Phones, tablets, Android TV and Fire TV · <a href="https://github.com/westviewz/Lumiere/releases/latest">Latest release</a></sub>
+</p>
+
+<p align="center">
   <sub>Unofficial Telegram media player built with Kotlin Multiplatform, Compose, TDLib, and Media3 / FFmpeg (Android) and libmpv (desktop source target). Forked from TMPlayer.</sub>
 </p>
 
